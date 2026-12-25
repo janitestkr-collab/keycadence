@@ -10,6 +10,7 @@ const passages = require('../public/passages.js');
 const { ComposureEngine } = require('../src/composure-engine');
 const {
   buildReplayModel,
+  buildPreviewReplayModel,
   extractRoughPhrase,
   getRequiredSpanCharIndices,
   sliceAttemptToSpan,
@@ -101,7 +102,13 @@ function createStudioVm({ search = '', fetchImpl = null, perfNowFn = null } = {}
       removeAttribute(k) { attrs.delete(k); },
       showModal() { this.open = true; },
       close() { this.open = false; },
-      replaceChildren() { this.children = []; },
+      replaceChildren(...nodes) {
+        this.children = [];
+        for (const n of nodes) {
+          if (n && Array.isArray(n.children)) this.children.push(...n.children);
+          else if (n) this.children.push(n);
+        }
+      },
       getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 278, width: 900, height: 278 }; },
       getContext() {
         return {
@@ -1634,7 +1641,237 @@ test('Synthetic multi-char insertText and insertReplacementText bursts withhold 
     assert.equal(deltaHtml.includes('7200'), false, `${syntheticType}: must NEVER emit 7200 WPM`);
     assert.equal(deltaHtml.includes('Line Time'), false, `${syntheticType}: must withhold Line Time on multi-char burst`);
     assert.ok(deltaHtml.includes('1 → <strong>0</strong>'), `${syntheticType}: typo comparison still shown cleanly`);
+
+    // Suppress 180 WPM EVERYWHERE on speedWithheld: Replay headline, top stat strip, SVG gutter, scrub readout, AND RAM history chips
+    const heroWpm = vmEnv.getEl('replayHeroWpm').textContent;
+    const headlineHtml = vmEnv.getEl('replayHeadline').innerHTML;
+    const replaySvgHtml = vmEnv.getEl('replaySvg').innerHTML;
+    const scrubHtml = vmEnv.getEl('replayScrubReadout').innerHTML;
+    const chipsHtml = vmEnv.getEl('ramHistoryChips').children.map((c) => c.innerHTML).join(' | ');
+
+    assert.equal(heroWpm, 'Speed: Withheld', `${syntheticType}: top stat strip must show Speed: Withheld, got: ${heroWpm}`);
+    assert.ok(headlineHtml.includes('Speed: Withheld'), `${syntheticType}: headline must show Speed: Withheld, got: ${headlineHtml}`);
+    assert.ok(replaySvgHtml.includes('Speed: Withheld'), `${syntheticType}: SVG cadence lane must show Speed: Withheld`);
+    assert.ok(scrubHtml.includes('Speed: Withheld'), `${syntheticType}: scrub readout must show Speed: Withheld, got: ${scrubHtml}`);
+    assert.ok(chipsHtml.includes('#2 · Speed: Withheld'), `${syntheticType}: RAM history chip #2 must show Speed: Withheld, got: ${chipsHtml}`);
+    for (const [label, str] of [
+      ['heroWpm', heroWpm],
+      ['headline', headlineHtml],
+      ['svg', replaySvgHtml],
+      ['scrub', scrubHtml],
+      ['ramHistory', chipsHtml],
+    ]) {
+      assert.equal(/180\s*wpm/i.test(str), false, `${syntheticType}: ${label} must NEVER show 180 WPM, got: ${str}`);
+    }
   }
+});
+
+test('Async pattern file.text() respects clearEpoch so delayed read cannot resurrect 4/8 after Clear Session Data', async () => {
+  let resolveSlowFile;
+  let rejectSlowFile;
+  const vmEnv = createStudioVm({
+    fetchImpl: async (url) => {
+      if (url === '/api/session/clear') {
+        return { ok: true, status: 200, async json() { return { ok: true, state: { cameraState: 'off' } }; } };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true, ownerToken: 'tok_epoch' }; } };
+    },
+  });
+  await vmEnv.flushMicrotasks();
+
+  const pattern4of8 = JSON.stringify({
+    schemaVersion: 1,
+    categories: {
+      parentheses: { opportunities: 8, typos: 4 },
+      braces: { opportunities: 0, typos: 0 },
+      brackets: { opportunities: 0, typos: 0 },
+      arrows_ops: { opportunities: 0, typos: 0 },
+      colons_semicolons: { opportunities: 0, typos: 0 },
+      quotes: { opportunities: 0, typos: 0 },
+    },
+  });
+
+  // 1. Start slow async file.text(), run Clear Session Data BEFORE it resolves, then resolve it
+  const fileInput = vmEnv.getEl('patternFileInput');
+  fileInput.files = [{ text: () => new Promise((resolve) => { resolveSlowFile = resolve; }) }];
+  fileInput.dispatchEvent('change');
+  await vmEnv.flushMicrotasks();
+
+  vmEnv.getEl('footerClearBtn').click();
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  resolveSlowFile(pattern4of8);
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  assert.equal(vmEnv.getEl('startPatternDrillBtn').disabled, true, 'Delayed file.text() after Clear must stay withheld');
+  assert.ok(
+    vmEnv.getEl('dialogCategoryGrid').innerHTML.includes('<strong>0</strong> / 0 typos'),
+    `Delayed file.text() must NOT resurrect 4/8, got: ${vmEnv.getEl('dialogCategoryGrid').innerHTML}`
+  );
+  assert.equal(vmEnv.getEl('dialogCategoryGrid').innerHTML.includes('<strong>4</strong> / 8 typos'), false);
+
+  // 2. Also ensure delayed file.text() rejection after Clear does NOT surface a stale error banner
+  fileInput.files = [{ text: () => new Promise((_, reject) => { rejectSlowFile = reject; }) }];
+  fileInput.dispatchEvent('change');
+  await vmEnv.flushMicrotasks();
+
+  vmEnv.getEl('footerClearBtn').click();
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  rejectSlowFile(new Error('late read failure'));
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  assert.equal(vmEnv.getEl('patternErrorBanner').hidden, true, 'Delayed file.text() rejection after Clear must not show stale error');
+});
+
+test('Same-session Pattern JSON import replaces active sessionBaselineProfile cleanly (export 1/2 -> re-import stays 1/2, never 2/4)', async () => {
+  let nowMs = 95000;
+  const vmEnv = createStudioVm({ perfNowFn: () => nowMs });
+  await vmEnv.flushMicrotasks();
+
+  // Apply Custom code with exactly 2 parentheses opportunities and type 1 typo on '('
+  const customLine = 'const x = fn(a) + 1234567890;';
+  vmEnv.getEl('customTextInput').value = customLine;
+  vmEnv.getEl('customTextInput').dispatchEvent('input');
+  vmEnv.getEl('customFmtCode').click();
+  vmEnv.getEl('applyCustomBtn').click();
+
+  const parenIdx = customLine.indexOf('(');
+  assert.ok(parenIdx > 0);
+  for (let i = 0; i < customLine.length; i++) {
+    nowMs += 110;
+    vmEnv.win.dispatchEvent('keydown', { key: i === parenIdx ? 'Z' : customLine[i], preventDefault() {} });
+  }
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  assert.equal(vmEnv.getEl('startPatternDrillBtn').disabled, true, '1/2 from Custom run must stay withheld');
+  assert.ok(vmEnv.getEl('dialogCategoryGrid').innerHTML.includes('<strong>1</strong> / 2 typos'));
+
+  // Export 1/2 Pattern JSON and immediately re-import it in the SAME session
+  vmEnv.getEl('exportPatternJsonBtn').click();
+  const dl = vmEnv.createdDownloads[vmEnv.createdDownloads.length - 1];
+  const exportedRaw = vmEnv.blobStore.get(dl.href);
+  const exportedObj = JSON.parse(exportedRaw);
+  assert.deepEqual(exportedObj.categories.parentheses, { opportunities: 2, typos: 1 });
+
+  const fileInput = vmEnv.getEl('patternFileInput');
+  fileInput.files = [{ text: async () => exportedRaw }];
+  fileInput.dispatchEvent('change');
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  // MUST stay 1/2 (NEVER 2/4), recommendation MUST stay withheld, and inline replacement status MUST appear
+  assert.equal(vmEnv.getEl('startPatternDrillBtn').disabled, true, 'Re-importing own 1/2 export must NOT unlock at 2/4');
+  assert.ok(vmEnv.getEl('dialogCategoryGrid').innerHTML.includes('<strong>1</strong> / 2 typos'));
+  assert.equal(vmEnv.getEl('dialogCategoryGrid').innerHTML.includes('<strong>2</strong> / 4 typos'), false);
+  assert.equal(vmEnv.getEl('patternImportStatus').hidden, false);
+  assert.equal(
+    vmEnv.getEl('patternImportStatus').textContent,
+    'Replaced current baseline with imported pattern counts'
+  );
+  assert.equal(
+    vmEnv.getEl('replayPatternImportStatus').textContent,
+    'Replaced current baseline with imported pattern counts'
+  );
+});
+
+test('Synthetic offline Sample Preview internal clock parity matches displayed timestamps and pulse peak within 0.05s / 0.1 bpm', () => {
+  const model = buildPreviewReplayModel();
+
+  // 1. Bracket '(' keystroke at cursor 98 matches 24.8s exactly (<= 0.05s)
+  assert.equal(model.passageText[98], '(', 'Cursor 98 must be the opening bracket "(" in batch.filter((f)');
+  const keyAt98 = model.keyTimeline.find((ev) => ev.cursor === 98);
+  assert.ok(keyAt98, 'keyTimeline must contain cursor 98');
+  assert.ok(Math.abs(keyAt98.t - 24.8) <= 0.05, `Expected cursor 98 at 24.8s (±0.05s), got ${keyAt98.t}`);
+  assert.ok(Math.abs(model.typos[0].t - 24.8) <= 0.05, `Expected typo at 24.8s, got ${model.typos[0].t}`);
+  assert.equal(model.typos[0].cursor, 98);
+
+  // 2. Pulse peak in sampled waveform matches +3.8 bpm at 26.2s (<= 0.05s / 0.1 bpm)
+  let maxPulse = model.pulseDeltaSamples[0];
+  for (const s of model.pulseDeltaSamples) {
+    if (s.deltaBpm > maxPulse.deltaBpm) maxPulse = s;
+  }
+  assert.ok(Math.abs(maxPulse.t - 26.2) <= 0.05, `Expected pulse peak at 26.2s (±0.05s), got ${maxPulse.t}`);
+  assert.ok(Math.abs(maxPulse.deltaBpm - 3.8) <= 0.1, `Expected pulse peak +3.8 bpm (±0.1), got ${maxPulse.deltaBpm}`);
+  assert.equal(model.peakPulseDeltaBpm, 3.8);
+  assert.equal(model.timingSequence.primaryPulsePeakSec, 26.2);
+
+  // 3. Hold [20.6s, 26.8s] (4.2s lead, 6.2s total) is flat in breathTrace and exhale trough lands at 29.4s
+  const hold = model.holdZones[0];
+  assert.equal(hold.start, 20.6);
+  assert.equal(hold.end, 26.8);
+  assert.equal(hold.durationSec, 6.2);
+  assert.equal(model.timingSequence.leadTimeSec, 4.2);
+
+  const holdSamples = model.breathTrace.filter((s) => s.t >= 20.6 && s.t <= 26.8);
+  assert.ok(holdSamples.length >= 60);
+  const holdMin = Math.min(...holdSamples.map((s) => s.norm));
+  const holdMax = Math.max(...holdSamples.map((s) => s.norm));
+  assert.ok(holdMax - holdMin <= 0.005, `Hold plateau must stay flat, got range ${(holdMax - holdMin).toFixed(4)}`);
+
+  const postHoldSamples = model.breathTrace.filter((s) => s.t >= 26.8 && s.t <= 31.5);
+  let exhaleMin = postHoldSamples[0];
+  for (const s of postHoldSamples) {
+    if (s.norm < exhaleMin.norm) exhaleMin = s;
+  }
+  assert.ok(Math.abs(exhaleMin.t - 29.4) <= 0.05, `Expected exhale trough at 29.4s (±0.05s), got ${exhaleMin.t}`);
+  assert.equal(model.exhaleResets[0].t, 29.4);
+  assert.equal(model.timingSequence.primaryExhaleSec, 29.4);
+
+  // 4. Displayed headline/insights/subline all agree with computed waveform & event metrics
+  assert.ok(model.headlineText.includes('4.2s before'));
+  assert.ok(model.insights.timingText.includes('4.2s after'));
+  assert.ok(model.insights.timingText.includes('+3.8 bpm at 26.2s'));
+  assert.ok(model.insights.exhaleText.includes('29.4s'));
+  assert.ok(model.insights.exhaleText.includes('2.6s'));
+  assert.ok(model.sublineText.includes('6.2s'));
+  assert.ok(model.sublineText.includes('+3.8 bpm'));
+  assert.ok(model.sublineText.includes('29.4s'));
+
+  // 5. Verify ?preview=replay VM renders the exact same aligned numbers
+  const vmEnv = createStudioVm({ search: '?preview=replay' });
+  assert.ok(vmEnv.getEl('replayHeadline').innerHTML.includes('4.2s before'));
+  assert.ok(vmEnv.getEl('insightTiming').innerHTML.includes('+3.8 bpm at 26.2s'));
+  assert.ok(vmEnv.getEl('insightExhale').innerHTML.includes('29.4s'));
+  assert.ok(vmEnv.getEl('replayHeroStats').innerHTML.includes('+3.8 bpm'));
+  assert.ok(vmEnv.getEl('replayHeroStats').innerHTML.includes('6.2s'));
+  assert.ok(vmEnv.getEl('replayHeroStats').innerHTML.includes('Exhale 29.4s'));
+});
+
+test('Standalone synthetic multi-char burst suppresses 180 WPM in Replay headline, top stat strip, SVG, scrub, and RAM history', async () => {
+  let nowMs = 98000;
+  const vmEnv = createStudioVm({ perfNowFn: () => nowMs });
+  await vmEnv.flushMicrotasks();
+
+  const customLine = 'const stable = batch.filter((f) => f.ok && f.deltaMs <= 42);';
+  vmEnv.getEl('customTextInput').value = customLine;
+  vmEnv.getEl('customTextInput').dispatchEvent('input');
+  vmEnv.getEl('customFmtCode').click();
+  vmEnv.getEl('applyCustomBtn').click();
+
+  const bridge = vmEnv.getEl('mobileInputBridge');
+  for (let offset = 0; offset < 60; offset += 15) {
+    bridge.dispatchEvent('beforeinput', {
+      inputType: 'insertReplacementText',
+      data: customLine.slice(offset, offset + 15),
+      preventDefault() {},
+    });
+  }
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  assert.equal(vmEnv.getEl('replayHeroWpm').textContent, 'Speed: Withheld');
+  assert.ok(vmEnv.getEl('replayHeadline').innerHTML.includes('Speed: Withheld'));
+  assert.ok(vmEnv.getEl('replaySvg').innerHTML.includes('Speed: Withheld'));
+  assert.ok(vmEnv.getEl('replayScrubReadout').innerHTML.includes('Speed: Withheld'));
+  const chipHtml = vmEnv.getEl('ramHistoryChips').children.map((c) => c.innerHTML).join(' ');
+  assert.ok(chipHtml.includes('#1 · Speed: Withheld'), `Expected #1 · Speed: Withheld, got: ${chipHtml}`);
+  assert.equal(/180\s*wpm/i.test(vmEnv.getEl('replayHeadline').innerHTML + vmEnv.getEl('replayHeroWpm').textContent + chipHtml), false);
 });
 
 test('Public assets and source files contain zero forbidden internal strings, local paths, or external font CDNs', () => {

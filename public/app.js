@@ -1142,18 +1142,56 @@
     const validCovSecStr = breathValidCoverageSec.toFixed(1);
     const totalDurStr = actualDurationSec.toFixed(1);
 
+    const keyTimeline = Array.isArray(typ.keyTimeline) ? typ.keyTimeline : [];
+    let hasImpossibleTimestampBurst = false;
+    if (keyTimeline.length >= 4) {
+      for (let i = 0; i <= keyTimeline.length - 4; i++) {
+        if (
+          typeof keyTimeline[i + 3]?.t === 'number' &&
+          typeof keyTimeline[i]?.t === 'number' &&
+          keyTimeline[i + 3].t - keyTimeline[i].t <= 0.02
+        ) {
+          hasImpossibleTimestampBurst = true;
+          break;
+        }
+      }
+    }
+    const hasMultiCharBurst = Boolean(
+      typ.hasMultiCharBurst || keyTimeline.some((ev) => Boolean(ev && ev.multiChar))
+    );
+    const speedWithheld = Boolean(
+      hasMultiCharBurst || hasImpossibleTimestampBurst || Boolean(typ.speedWithheld)
+    );
+    const speedWithheldReason = speedWithheld
+      ? hasMultiCharBurst
+        ? 'Multi-char input detected — speed withheld'
+        : 'Impossible input burst detected — speed withheld'
+      : null;
+
     let headlineHtml;
     let headlineText;
     if (isFallback) {
-      headlineHtml = `Typing-only fallback summary — <em>${finalWpm} wpm</em> at ${finalAcc.toFixed(1)}% accuracy (server replay sync failed).`;
-      headlineText = `Typing-only fallback summary — ${finalWpm} wpm at ${finalAcc.toFixed(1)}% accuracy (server replay sync failed).`;
+      headlineHtml = speedWithheld
+        ? `Typing-only fallback summary — <em>Speed: Withheld</em> at ${finalAcc.toFixed(1)}% accuracy (server replay sync failed).`
+        : `Typing-only fallback summary — <em>${finalWpm} wpm</em> at ${finalAcc.toFixed(1)}% accuracy (server replay sync failed).`;
+      headlineText = speedWithheld
+        ? `Typing-only fallback summary — Speed: Withheld at ${finalAcc.toFixed(1)}% accuracy (server replay sync failed).`
+        : `Typing-only fallback summary — ${finalWpm} wpm at ${finalAcc.toFixed(1)}% accuracy (server replay sync failed).`;
     } else if (!cameraUsed) {
       if (typos.length === 0) {
-        headlineHtml = `Clean keyboard-only sprint — <em>${finalWpm} wpm</em> at ${finalAcc.toFixed(1)}% accuracy.`;
-        headlineText = `Clean keyboard-only sprint — ${finalWpm} wpm at ${finalAcc.toFixed(1)}% accuracy.`;
+        headlineHtml = speedWithheld
+          ? `Clean keyboard-only sprint — <em>Speed: Withheld</em> at ${finalAcc.toFixed(1)}% accuracy.`
+          : `Clean keyboard-only sprint — <em>${finalWpm} wpm</em> at ${finalAcc.toFixed(1)}% accuracy.`;
+        headlineText = speedWithheld
+          ? `Clean keyboard-only sprint — Speed: Withheld at ${finalAcc.toFixed(1)}% accuracy.`
+          : `Clean keyboard-only sprint — ${finalWpm} wpm at ${finalAcc.toFixed(1)}% accuracy.`;
       } else {
-        headlineHtml = `Keyboard-only sprint finished at <em>${finalWpm} wpm</em> with ${finalAcc.toFixed(1)}% accuracy.`;
-        headlineText = `Keyboard-only sprint finished at ${finalWpm} wpm with ${finalAcc.toFixed(1)}% accuracy.`;
+        headlineHtml = speedWithheld
+          ? `Keyboard-only sprint finished — <em>Speed: Withheld</em> with ${finalAcc.toFixed(1)}% accuracy.`
+          : `Keyboard-only sprint finished at <em>${finalWpm} wpm</em> with ${finalAcc.toFixed(1)}% accuracy.`;
+        headlineText = speedWithheld
+          ? `Keyboard-only sprint finished — Speed: Withheld with ${finalAcc.toFixed(1)}% accuracy.`
+          : `Keyboard-only sprint finished at ${finalWpm} wpm with ${finalAcc.toFixed(1)}% accuracy.`;
       }
     } else if (holdZones.length === 0 && tensionCues.length > 0) {
       const cue = tensionCues[0];
@@ -1165,14 +1203,26 @@
         headlineHtml = `Steady breath across the full sprint (${coveragePct}% valid coverage, ${validCovSecStr}/${totalDurStr}s) — <em>0 breath-hold zones</em> recorded.`;
         headlineText = `Steady breath across the full sprint (${coveragePct}% valid coverage, ${validCovSecStr}/${totalDurStr}s) — 0 breath-hold zones recorded.`;
       } else if (breathMeasured) {
-        headlineHtml = `Sprint complete at <em>${finalWpm} wpm</em> — ${coveragePct}% valid breath coverage (${validCovSecStr}/${totalDurStr}s); 0 holds recorded in measured span.`;
-        headlineText = `Sprint complete at ${finalWpm} wpm — ${coveragePct}% valid breath coverage (${validCovSecStr}/${totalDurStr}s); 0 holds recorded in measured span.`;
+        headlineHtml = speedWithheld
+          ? `Sprint complete (<em>Speed: Withheld</em>) — ${coveragePct}% valid breath coverage (${validCovSecStr}/${totalDurStr}s); 0 holds recorded in measured span.`
+          : `Sprint complete at <em>${finalWpm} wpm</em> — ${coveragePct}% valid breath coverage (${validCovSecStr}/${totalDurStr}s); 0 holds recorded in measured span.`;
+        headlineText = speedWithheld
+          ? `Sprint complete (Speed: Withheld) — ${coveragePct}% valid breath coverage (${validCovSecStr}/${totalDurStr}s); 0 holds recorded in measured span.`
+          : `Sprint complete at ${finalWpm} wpm — ${coveragePct}% valid breath coverage (${validCovSecStr}/${totalDurStr}s); 0 holds recorded in measured span.`;
       } else if (validBreathCount > 0 && breathCoverageRatio > 0) {
-        headlineHtml = `Sprint complete at <em>${finalWpm} wpm</em> — breath unmeasured (${coveragePct}% valid signal, ${validCovSecStr}/${totalDurStr}s).`;
-        headlineText = `Sprint complete at ${finalWpm} wpm — breath unmeasured (${coveragePct}% valid signal, ${validCovSecStr}/${totalDurStr}s).`;
+        headlineHtml = speedWithheld
+          ? `Sprint complete (<em>Speed: Withheld</em>) — breath unmeasured (${coveragePct}% valid signal, ${validCovSecStr}/${totalDurStr}s).`
+          : `Sprint complete at <em>${finalWpm} wpm</em> — breath unmeasured (${coveragePct}% valid signal, ${validCovSecStr}/${totalDurStr}s).`;
+        headlineText = speedWithheld
+          ? `Sprint complete (Speed: Withheld) — breath unmeasured (${coveragePct}% valid signal, ${validCovSecStr}/${totalDurStr}s).`
+          : `Sprint complete at ${finalWpm} wpm — breath unmeasured (${coveragePct}% valid signal, ${validCovSecStr}/${totalDurStr}s).`;
       } else {
-        headlineHtml = `Sprint complete at <em>${finalWpm} wpm</em> — breath unmeasured (no valid breath signal).`;
-        headlineText = `Sprint complete at ${finalWpm} wpm — breath unmeasured (no valid breath signal).`;
+        headlineHtml = speedWithheld
+          ? `Sprint complete (<em>Speed: Withheld</em>) — breath unmeasured (no valid breath signal).`
+          : `Sprint complete at <em>${finalWpm} wpm</em> — breath unmeasured (no valid breath signal).`;
+        headlineText = speedWithheld
+          ? `Sprint complete (Speed: Withheld) — breath unmeasured (no valid breath signal).`
+          : `Sprint complete at ${finalWpm} wpm — breath unmeasured (no valid breath signal).`;
       }
     } else if (leadTimeSec !== null && leadTimeSec > 0) {
       const noun = typosInPrimaryHold.length > 1 ? 'the typo cluster' : 'the typo';
@@ -1190,10 +1240,14 @@
     const durLabel = `${Math.round(actualDurationSec)}s`;
     const subPartsHtml = [
       `${durLabel} ${escapeHtml(modeLabel)} Sprint`,
-      `<strong>${finalWpm} wpm</strong>`,
+      speedWithheld ? '<strong>Speed: Withheld</strong>' : `<strong>${finalWpm} wpm</strong>`,
       `<strong>${finalAcc.toFixed(1)}% acc</strong>`,
     ];
-    const subPartsText = [`${durLabel} ${modeLabel} Sprint`, `${finalWpm} wpm`, `${finalAcc.toFixed(1)}% acc`];
+    const subPartsText = [
+      `${durLabel} ${modeLabel} Sprint`,
+      speedWithheld ? 'Speed: Withheld' : `${finalWpm} wpm`,
+      `${finalAcc.toFixed(1)}% acc`,
+    ];
 
     if (isFallback) {
       subPartsHtml.push('Typing-only fallback (server sync failed)');
@@ -1326,7 +1380,7 @@
         exhaleText = exhaleHtml;
       }
     } else if (clearedHold && clearedHold.clearedBy === 'live_exhale') {
-      const wpmNote = postExhaleWpm !== null ? `; subsequent typing pace reached ${postExhaleWpm} wpm` : '';
+      const wpmNote = !speedWithheld && postExhaleWpm !== null ? `; subsequent typing pace reached ${postExhaleWpm} wpm` : '';
       if (
         clearedHold.settleSec !== null &&
         primaryPeakPulse &&
@@ -1506,11 +1560,10 @@
       modeLabel,
       langLabel: typ.langLabel || modeLabel,
       passageText: typeof typ.passageText === 'string' ? typ.passageText : '',
-      keyTimeline: Array.isArray(typ.keyTimeline) ? typ.keyTimeline : [],
-      hasMultiCharBurst: Boolean(
-        typ.hasMultiCharBurst ||
-          (Array.isArray(typ.keyTimeline) && typ.keyTimeline.some((ev) => Boolean(ev && ev.multiChar)))
-      ),
+      keyTimeline,
+      hasMultiCharBurst,
+      speedWithheld,
+      speedWithheldReason,
       cameraUsed,
       fps: typeof exp.sdkTelemetry?.sustainedFps === 'number'
         ? Math.round(exp.sdkTelemetry.sustainedFps)
@@ -2065,9 +2118,192 @@
     return { ok: true, profile: normalized };
   }
 
+  const REPLAY_FIXTURE = {
+    durationSec: 45,
+    restingBaseBpm: 64,
+    passageText:
+      'function coalesceFrames<T>(batch: ReadonlyArray<Frame<T>>): Window {\n  const stable = batch.filter((f) => f.ok && f.deltaMs <= 42);\n  return reduceCadence(stable, { holdThresholdMs: 6000 });\n}',
+    holdZones: [
+      { start: 20.6, end: 26.8, label: 'Hold · 6.2s' },
+    ],
+    exhaleResets: [
+      { t: 29.4, reason: 'live_exhale' },
+    ],
+    blinkGaps: [],
+    typos: [
+      { t: 24.8, cursor: 98, note: "typo '(' · 24.8s" },
+    ],
+    blinks: [2.0, 5.1, 8.6, 12.4, 15.8, 19.6, 29.4, 32.3, 35.4, 39.2, 42.6],
+  };
+
+  function evalReplayWpm(t) {
+    let v = 74 + 2.8 * Math.sin(t * 0.22);
+    v -= 14 * Math.exp(-Math.pow((t - 24.8) / 2.9, 2));
+    v += 4 * Math.exp(-Math.pow((t - 35.0) / 5.5, 2));
+    return Math.max(54, Math.min(86, v));
+  }
+
+  function evalReplayPulseDelta(t) {
+    const baselineWave = 0.9 + 0.2 * Math.cos((t - 26.2) * 0.22);
+    const peakLift = 2.7 * Math.exp(-Math.pow((t - 26.2) / 5.0, 2));
+    return Math.max(0.2, Math.min(4.8, baselineWave + peakLift));
+  }
+
+  function evalReplayBreath(t) {
+    const wave = 0.82 * Math.cos(((t - 26.8) * Math.PI) / 2.6);
+    let holdMask = 0;
+    if (t > 19.6 && t < 27.8) {
+      const rampIn = Math.min(1, Math.max(0, (t - 19.6) / 1.0));
+      const rampOut = Math.min(1, Math.max(0, (27.8 - t) / 1.0));
+      holdMask = Math.min(rampIn, rampOut);
+    }
+    const exhaleDip = -0.18 * Math.exp(-Math.pow((t - 29.4) / 0.85, 2));
+    return Math.max(-1.05, Math.min(1.05, wave * (1 - holdMask) + 0.34 * holdMask + exhaleDip));
+  }
+
+  function buildPreviewReplayModel() {
+    const dur = REPLAY_FIXTURE.durationSec;
+    const stepCount = Math.round(dur * 10);
+    const wpmSamples = [];
+    const pulseDeltaSamples = [];
+    const breathTrace = [];
+    for (let i = 0; i <= stepCount; i++) {
+      const t = +(i / 10).toFixed(1);
+      wpmSamples.push({ t, wpm: +evalReplayWpm(t).toFixed(2) });
+      pulseDeltaSamples.push({ t, deltaBpm: +evalReplayPulseDelta(t).toFixed(3) });
+      const bVal = +evalReplayBreath(t).toFixed(4);
+      breathTrace.push({ t, value: bVal, norm: bVal });
+    }
+
+    const txtLen = REPLAY_FIXTURE.passageText.length;
+    const primaryFixtureTypo = REPLAY_FIXTURE.typos[0];
+    const anchorCursor = primaryFixtureTypo.cursor;
+    const anchorTimeSec = primaryFixtureTypo.t;
+    const keyTimeline = [];
+    for (let i = 0; i < txtLen; i++) {
+      const t =
+        i <= anchorCursor
+          ? (i / Math.max(1, anchorCursor)) * anchorTimeSec
+          : anchorTimeSec + ((i - anchorCursor) / Math.max(1, txtLen - 1 - anchorCursor)) * (dur - anchorTimeSec);
+      keyTimeline.push({ t: +t.toFixed(2), cursor: i });
+    }
+
+    const typos = REPLAY_FIXTURE.typos.map((tp) => {
+      const matchedKey = keyTimeline.find((ev) => ev.cursor === tp.cursor);
+      const tExact = matchedKey ? matchedKey.t : tp.t;
+      return {
+        ...tp,
+        t: tExact,
+        wpm: Math.round(evalReplayWpm(tExact)),
+      };
+    });
+
+    const primaryHoldRaw = REPLAY_FIXTURE.holdZones[0];
+    const holdDurationSec = +(primaryHoldRaw.end - primaryHoldRaw.start).toFixed(1);
+    const primaryTypo = typos[0];
+    const leadTimeSec = +(primaryTypo.t - primaryHoldRaw.start).toFixed(1);
+
+    let peakPulseSample = pulseDeltaSamples[0];
+    for (const s of pulseDeltaSamples) {
+      if (s.deltaBpm > peakPulseSample.deltaBpm) peakPulseSample = s;
+    }
+    const peakPulseDeltaBpm = +peakPulseSample.deltaBpm.toFixed(1);
+    const primaryPulsePeakSec = +peakPulseSample.t.toFixed(1);
+
+    let exhaleTrough = null;
+    for (const s of breathTrace) {
+      if (s.t >= primaryHoldRaw.end && s.t <= primaryHoldRaw.end + 4.5) {
+        if (!exhaleTrough || s.norm < exhaleTrough.norm) exhaleTrough = s;
+      }
+    }
+    const primaryExhaleSec = exhaleTrough ? +exhaleTrough.t.toFixed(1) : REPLAY_FIXTURE.exhaleResets[0].t;
+    const settleSec = +(primaryExhaleSec - primaryHoldRaw.end).toFixed(1);
+
+    const finalWpm = Math.round(
+      wpmSamples.reduce((sum, s) => sum + s.wpm, 0) / Math.max(1, wpmSamples.length)
+    );
+    const finalAcc = +(((txtLen - typos.length) / Math.max(1, txtLen)) * 100).toFixed(1);
+    const blinkRatePerMin = +((REPLAY_FIXTURE.blinks.length / dur) * 60).toFixed(1);
+    const baseBpm = REPLAY_FIXTURE.restingBaseBpm;
+    const peakDeltaStr = formatSignedBpm(peakPulseDeltaBpm);
+
+    const holdZones = REPLAY_FIXTURE.holdZones.map((z) => {
+      const zDur = +(z.end - z.start).toFixed(1);
+      return {
+        ...z,
+        label: `Hold · ${zDur.toFixed(1)}s`,
+        durationSec: zDur,
+        clearedBy: 'live_exhale',
+        settleSec,
+      };
+    });
+    const exhaleResets = [{ t: primaryExhaleSec, reason: 'live_exhale' }];
+
+    return {
+      isPreview: true,
+      speedWithheld: false,
+      speedWithheldReason: null,
+      mode: 'code',
+      modeLabel: 'Code',
+      langLabel: 'TypeScript',
+      passageText: REPLAY_FIXTURE.passageText,
+      keyTimeline,
+      cameraUsed: true,
+      fps: 29,
+      durationSec: dur,
+      actualDurationSec: dur,
+      breathValidCoverageSec: dur,
+      breathCoverageRatio: 1,
+      breathMeasured: true,
+      breathRateBpm: null,
+      restingBaseBpm: baseBpm,
+      peakPulseDeltaBpm,
+      finalWpm,
+      finalAcc,
+      blinkRatePerMin,
+      wpmSamples,
+      pulseDeltaSamples,
+      breathTrace,
+      holdZones,
+      exhaleResets,
+      typos,
+      blinks: REPLAY_FIXTURE.blinks,
+      blinkGaps: REPLAY_FIXTURE.blinkGaps,
+      timingSequence: {
+        leadTimeSec,
+        primaryHoldStartSec: primaryHoldRaw.start,
+        primaryFirstTypoSec: primaryTypo.t,
+        primaryPulsePeakSec,
+        primaryPulsePeakDeltaBpm: peakPulseDeltaBpm,
+        primaryExhaleSec,
+        primarySettleSec: settleSec,
+      },
+      headlineHtml: `Breath held <em>${leadTimeSec.toFixed(1)}s before</em> the bracket typo — cleared cleanly on exhale.`,
+      headlineText: `Breath held ${leadTimeSec.toFixed(1)}s before the bracket typo — cleared cleanly on exhale.`,
+      sublineHtml: `${dur}s TypeScript Sample Preview · <strong>${finalWpm} wpm</strong> · <strong>${finalAcc.toFixed(1)}% acc</strong> · Peak <strong>${peakDeltaStr} bpm</strong> vs ${baseBpm} bpm base · 1 hold (${holdDurationSec.toFixed(1)}s) · Exhale reset ${primaryExhaleSec.toFixed(1)}s`,
+      sublineText: `${dur}s TypeScript Sample Preview · ${finalWpm} wpm · ${finalAcc.toFixed(1)}% acc · Peak ${peakDeltaStr} bpm vs ${baseBpm} bpm base · 1 hold (${holdDurationSec.toFixed(1)}s) · Exhale reset ${primaryExhaleSec.toFixed(1)}s`,
+      callout: null,
+      insights: {
+        timingHtml: `The bracket typo began <strong>${leadTimeSec.toFixed(1)}s after</strong> chest motion flattened — pulse peaked at ${peakDeltaStr} bpm at ${primaryPulsePeakSec.toFixed(1)}s.`,
+        timingText: `The bracket typo began ${leadTimeSec.toFixed(1)}s after chest motion flattened — pulse peaked at ${peakDeltaStr} bpm at ${primaryPulsePeakSec.toFixed(1)}s.`,
+        exhaleHtml: `Smooth exhale detected at <strong>${primaryExhaleSec.toFixed(1)}s</strong>; pulse settled toward resting base over the next ${settleSec.toFixed(1)}s.`,
+        exhaleText: `Smooth exhale detected at ${primaryExhaleSec.toFixed(1)}s; pulse settled toward resting base over the next ${settleSec.toFixed(1)}s.`,
+        blinkHtml: `Average <strong>${blinkRatePerMin.toFixed(1)} blinks/min</strong> (${REPLAY_FIXTURE.blinks.length} blinks recorded) with zero stare gaps over 8s.`,
+        blinkText: `Average ${blinkRatePerMin.toFixed(1)} blinks/min (${REPLAY_FIXTURE.blinks.length} blinks recorded) with zero stare gaps over 8s.`,
+      },
+      initialScrubTimeSec: primaryTypo.t,
+      evalWpm: evalReplayWpm,
+      evalPulseDelta: evalReplayPulseDelta,
+      evalBreath: evalReplayBreath,
+      findHoldZone: (t) => holdZones.find((z) => t >= z.start && t <= z.end) || null,
+      isInHoldZone: (t) => holdZones.some((z) => t >= z.start && t <= z.end),
+    };
+  }
+
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       buildReplayModel,
+      buildPreviewReplayModel,
       sampleSeriesAt,
       extractRoughPhrase,
       getRequiredSpanCharIndices,
@@ -2173,137 +2409,6 @@
       },
     },
   };
-
-  const REPLAY_FIXTURE = {
-    durationSec: 45,
-    restingBaseBpm: 64,
-    passageText:
-      'function coalesceFrames<T>(batch: ReadonlyArray<Frame<T>>): Window {\n  const stable = batch.filter((f) => f.ok && f.deltaMs <= 42);\n  return reduceCadence(stable, { holdThresholdMs: 6000 });\n}',
-    holdZones: [
-      { start: 20.6, end: 26.8, label: 'Hold · 6.2s' },
-    ],
-    blinkGaps: [],
-    typos: [
-      { t: 24.8, wpm: 64, cursor: 98, note: "typo '(' · 24.8s" },
-    ],
-    blinks: [2.0, 5.1, 8.6, 12.4, 15.8, 19.6, 29.4, 32.3, 35.4, 39.2, 42.6],
-  };
-
-  function evalReplayWpm(t) {
-    let v = 74 + 2.8 * Math.sin(t * 0.22);
-    v -= 14 * Math.exp(-Math.pow((t - 24.8) / 2.9, 2));
-    v += 4 * Math.exp(-Math.pow((t - 35.0) / 5.5, 2));
-    return Math.max(54, Math.min(86, v));
-  }
-
-  function evalReplayPulseDelta(t) {
-    let d = 0.9 + 0.25 * Math.sin(t * 0.2);
-    d += 2.9 * Math.exp(-Math.pow((t - 26.2) / 5.2, 2));
-    return Math.max(0.2, Math.min(4.8, d));
-  }
-
-  function evalReplayBreath(t) {
-    const wave = Math.sin((t * Math.PI * 2) / 8.2);
-    let holdMask = 0;
-    if (t > 19.8 && t < 27.6) {
-      const rampIn = Math.min(1, Math.max(0, (t - 19.8) / 1.0));
-      const rampOut = Math.min(1, Math.max(0, (27.6 - t) / 1.0));
-      holdMask = Math.min(rampIn, rampOut);
-    }
-    const exhaleDip = -0.32 * Math.exp(-Math.pow((t - 29.4) / 1.1, 2));
-    return wave * (1 - holdMask) + 0.34 * holdMask + exhaleDip;
-  }
-
-  function buildPreviewReplayModel() {
-    const wpmSamples = [];
-    for (let i = 0; i <= 180; i++) {
-      const t = (i / 180) * REPLAY_FIXTURE.durationSec;
-      wpmSamples.push({ t, wpm: evalReplayWpm(t) });
-    }
-    const pulseDeltaSamples = [];
-    for (let i = 0; i <= 180; i++) {
-      const t = (i / 180) * REPLAY_FIXTURE.durationSec;
-      pulseDeltaSamples.push({ t, deltaBpm: evalReplayPulseDelta(t) });
-    }
-    const breathTrace = [];
-    for (let i = 0; i <= 220; i++) {
-      const t = (i / 220) * REPLAY_FIXTURE.durationSec;
-      const v = evalReplayBreath(t);
-      breathTrace.push({ t, value: v, norm: v });
-    }
-    const keyTimeline = [];
-    const txtLen = REPLAY_FIXTURE.passageText.length;
-    for (let i = 0; i < txtLen; i++) {
-      keyTimeline.push({ t: +((i / Math.max(1, txtLen - 1)) * REPLAY_FIXTURE.durationSec).toFixed(2), cursor: i });
-    }
-
-    return {
-      isPreview: true,
-      mode: 'code',
-      modeLabel: 'Code',
-      langLabel: 'TypeScript',
-      passageText: REPLAY_FIXTURE.passageText,
-      keyTimeline,
-      cameraUsed: true,
-      fps: 29,
-      durationSec: REPLAY_FIXTURE.durationSec,
-      actualDurationSec: REPLAY_FIXTURE.durationSec,
-      breathValidCoverageSec: REPLAY_FIXTURE.durationSec,
-      breathCoverageRatio: 1,
-      breathMeasured: true,
-      breathRateBpm: null,
-      restingBaseBpm: REPLAY_FIXTURE.restingBaseBpm,
-      peakPulseDeltaBpm: 3.8,
-      finalWpm: 72,
-      finalAcc: 97.4,
-      blinkRatePerMin: 14.7,
-      wpmSamples,
-      pulseDeltaSamples,
-      breathTrace,
-      holdZones: REPLAY_FIXTURE.holdZones.map((z) => ({
-        ...z,
-        durationSec: +(z.end - z.start).toFixed(1),
-        clearedBy: 'live_exhale',
-        settleSec: 2.6,
-      })),
-      exhaleResets: [{ t: 29.4, reason: 'live_exhale' }],
-      typos: REPLAY_FIXTURE.typos,
-      blinks: REPLAY_FIXTURE.blinks,
-      blinkGaps: REPLAY_FIXTURE.blinkGaps,
-      timingSequence: {
-        leadTimeSec: 4.2,
-        primaryPulsePeakSec: 26.2,
-        primaryExhaleSec: 29.4,
-      },
-      headlineHtml: 'Breath held <em>4.2s before</em> the bracket typo — cleared cleanly on exhale.',
-      headlineText: 'Breath held 4.2s before the bracket typo — cleared cleanly on exhale.',
-      sublineHtml:
-        '45s TypeScript Sample Preview · <strong>72 wpm</strong> · <strong>97.4% acc</strong> · Peak <strong>+3.8 bpm</strong> vs 64 bpm base · 1 hold (6.2s) · Exhale reset 29.4s',
-      sublineText:
-        '45s TypeScript Sample Preview · 72 wpm · 97.4% acc · Peak +3.8 bpm vs 64 bpm base · 1 hold (6.2s) · Exhale reset 29.4s',
-      callout: null,
-      insights: {
-        timingHtml:
-          'The bracket typo began <strong>4.2s after</strong> chest motion flattened — pulse peaked at +3.8 bpm at 26.2s.',
-        timingText:
-          'The bracket typo began 4.2s after chest motion flattened — pulse peaked at +3.8 bpm at 26.2s.',
-        exhaleHtml:
-          'Smooth exhale detected at <strong>29.4s</strong>; pulse settled toward resting base over the next 2.6s.',
-        exhaleText:
-          'Smooth exhale detected at 29.4s; pulse settled toward resting base over the next 2.6s.',
-        blinkHtml:
-          'Average <strong>14.7 blinks/min</strong> (11 blinks recorded) with zero stare gaps over 8s.',
-        blinkText:
-          'Average 14.7 blinks/min (11 blinks recorded) with zero stare gaps over 8s.',
-      },
-      initialScrubTimeSec: 24.8,
-      evalWpm: evalReplayWpm,
-      evalPulseDelta: evalReplayPulseDelta,
-      evalBreath: evalReplayBreath,
-      findHoldZone: (t) => REPLAY_FIXTURE.holdZones.find((z) => t >= z.start && t <= z.end) || null,
-      isInHoldZone: (t) => REPLAY_FIXTURE.holdZones.some((z) => t >= z.start && t <= z.end),
-    };
-  }
 
   /* ========================================================================
      Tactile Web Audio Synthesizer (Zero External Audio Files · Gesture-Safe)
@@ -2551,6 +2656,7 @@
     weaknessDrillSession: null,
     verificationResult: null,
     patternErrorMsg: '',
+    patternImportStatus: '',
     patternSeed: 0,
 
     // In-memory 5-sprint RAM history rail (never persisted to disk)
@@ -2793,6 +2899,7 @@
     weaknessRecommendation: document.getElementById('weaknessRecommendation'),
     weaknessStatusPill: document.getElementById('weaknessStatusPill'),
     weaknessVerdictBox: document.getElementById('weaknessVerdictBox'),
+    replayPatternImportStatus: document.getElementById('replayPatternImportStatus'),
     replayPatternError: document.getElementById('replayPatternError'),
     replayPatternErrorText: document.getElementById('replayPatternErrorText'),
     weaknessCategoryGrid: document.getElementById('weaknessCategoryGrid'),
@@ -2806,6 +2913,7 @@
     dialogPatternStatusPill: document.getElementById('dialogPatternStatusPill'),
     patternErrorBanner: document.getElementById('patternErrorBanner'),
     patternErrorBannerText: document.getElementById('patternErrorBannerText'),
+    patternImportStatus: document.getElementById('patternImportStatus'),
     dialogVerificationBox: document.getElementById('dialogVerificationBox'),
     dialogCategoryGrid: document.getElementById('dialogCategoryGrid'),
     dialogRecommendationText: document.getElementById('dialogRecommendationText'),
@@ -3342,7 +3450,7 @@
             `SEPARATE CHECK LINE · ${ws.label.toUpperCase()} (${ws.symbols}) — Separate check line compared against baseline`;
         } else {
           dom.drillBannerLabel.textContent =
-            `SYNTAX DRILL · ${ws.label.toUpperCase()} (${ws.symbols}) · LINE ${ws.stepIndex + 1}/3 — Fresh targeted practice`;
+            `SYNTAX DRILL · ${ws.label.toUpperCase()} (${ws.symbols}) · LINE ${ws.stepIndex + 1}/3 — Targeted syntax practice`;
         }
       } else if (app.drillAttemptNumber === 1 || !app.drillBaselineAttempt) {
         const lineDesc =
@@ -4119,6 +4227,7 @@
     } else {
       // Accumulate syntax opportunities & typos across completed normal / Custom / line sprints
       app.sessionBaselineProfile = mergePatternProfiles(app.sessionBaselineProfile, runSyntaxProfile);
+      app.patternImportStatus = '';
       recomputeWeaknessProfile();
 
       if (wasDrill && app.drillBaselineAttempt) {
@@ -4588,6 +4697,7 @@
     app.weaknessDrillSession = null;
     app.verificationResult = null;
     app.patternErrorMsg = '';
+    app.patternImportStatus = '';
     if (app.passageMode === 'custom') {
       app.passageMode = 'prose';
       syncModeTabUI();
@@ -4656,6 +4766,14 @@
     }
     if (dom.patternErrorBanner) dom.patternErrorBanner.hidden = true;
     if (dom.replayPatternError) dom.replayPatternError.hidden = true;
+    if (dom.patternImportStatus) {
+      dom.patternImportStatus.hidden = true;
+      dom.patternImportStatus.textContent = '';
+    }
+    if (dom.replayPatternImportStatus) {
+      dom.replayPatternImportStatus.hidden = true;
+      dom.replayPatternImportStatus.textContent = '';
+    }
     if (dom.ramHistoryRail) dom.ramHistoryRail.hidden = true;
     if (dom.ramHistoryChips) dom.ramHistoryChips.innerHTML = '';
     if (dom.insightTiming) dom.insightTiming.textContent = 'Timing alignment appears once a sprint completes.';
@@ -5772,7 +5890,9 @@
     }
 
     if (dom.replayHeroWpm) {
-      dom.replayHeroWpm.textContent = `${model.finalWpm} WPM`;
+      dom.replayHeroWpm.textContent = model.speedWithheld
+        ? 'Speed: Withheld'
+        : `${model.finalWpm} WPM`;
     }
     if (dom.replayHeroStats) {
       const holdsCount = Array.isArray(model.holdZones) ? model.holdZones.length : 0;
@@ -6069,7 +6189,8 @@
       btn.className = `ram-chip${idx === app.activeHistoryIdx ? ' is-active' : ''}`;
       const hasHold = Array.isArray(m.holdZones) && m.holdZones.length > 0;
       const pulseStr = m.peakPulseDeltaBpm !== null ? ` · ${formatSignedBpm(m.peakPulseDeltaBpm)}` : '';
-      btn.innerHTML = `<span class="ram-chip-dot${hasHold ? ' is-hold' : ''}" aria-hidden="true"></span>#${entry.id} · ${m.finalWpm} WPM${pulseStr}`;
+      const speedLabel = m.speedWithheld ? 'Speed: Withheld' : `${m.finalWpm} WPM`;
+      btn.innerHTML = `<span class="ram-chip-dot${hasHold ? ' is-hold' : ''}" aria-hidden="true"></span>#${entry.id} · ${speedLabel}${pulseStr}`;
       btn.addEventListener('click', () => {
         stopReplayPlayback();
         app.activeHistoryIdx = idx;
@@ -6279,7 +6400,7 @@
         ? `Drill complete (3/3) for <strong>${escapeHtml(activeSession.label)} (${escapeHtml(activeSession.symbols)})</strong> — run the Separate Check Line to compare against baseline.`
         : `Active <strong>${escapeHtml(activeSession.label)} (${escapeHtml(activeSession.symbols)})</strong> drill — Line ${activeSession.stepIndex}/3 complete. Continue to Line ${activeSession.stepIndex + 1}/3.`
       : evalRes.recommendedEntry
-        ? `Top weakness: <strong>${escapeHtml(evalRes.recommendedEntry.label)} (${escapeHtml(evalRes.recommendedEntry.symbols)})</strong> at ${evalRes.recommendedEntry.typos}/${evalRes.recommendedEntry.opportunities} (${evalRes.recommendedEntry.errorRatePct.toFixed(1)}%). Ready for 3 fresh drill lines + 1 Separate Check Line.`
+        ? `Top weakness: <strong>${escapeHtml(evalRes.recommendedEntry.label)} (${escapeHtml(evalRes.recommendedEntry.symbols)})</strong> at ${evalRes.recommendedEntry.typos}/${evalRes.recommendedEntry.opportunities} (${evalRes.recommendedEntry.errorRatePct.toFixed(1)}%). Ready for 3 targeted drill lines + 1 Separate Check Line.`
         : escapeHtml(evalRes.withheldReason);
 
     const statusText = activeSession
@@ -6385,6 +6506,16 @@
       setBtnLabel(dom.startPatternDrillBtn, dom.startPatternDrillLabel, drillBtnLabel);
     }
 
+    const hasImportStatus = Boolean(app.patternImportStatus);
+    if (dom.patternImportStatus) {
+      dom.patternImportStatus.hidden = !hasImportStatus;
+      dom.patternImportStatus.textContent = app.patternImportStatus || '';
+    }
+    if (dom.replayPatternImportStatus) {
+      dom.replayPatternImportStatus.hidden = !hasImportStatus;
+      dom.replayPatternImportStatus.textContent = app.patternImportStatus || '';
+    }
+
     syncPatternErrorBanners();
     syncSessionControlButtons();
   }
@@ -6459,7 +6590,11 @@
       label: pack.label,
       symbols: pack.symbols,
       baselineStats,
-      baselineSource: app.importedPatternBaseline ? 'imported_and_session' : 'session',
+      baselineSource: app.importedPatternBaseline
+        ? hasAnyWeaknessStats(app.sessionBaselineProfile)
+          ? 'imported_and_session'
+          : 'imported'
+        : 'session',
       pack,
       stepIndex: 0,
     };
@@ -6489,14 +6624,24 @@
       showToast(`Pattern import rejected: ${res.error}`);
       return false;
     }
+    const hadActiveBaseline =
+      hasAnyWeaknessStats(app.sessionBaselineProfile) || app.importedPatternBaseline !== null;
     app.patternErrorMsg = '';
-    // Replace imported baseline (never accumulate repeated imports on top of each other)
+    // Replace active baseline cleanly (clear same-session counts so re-importing an export never doubles counts)
+    app.sessionBaselineProfile = createEmptyPatternProfile();
     app.importedPatternBaseline = clonePatternProfile(res.profile);
+    app.patternImportStatus = hadActiveBaseline
+      ? 'Replaced current baseline with imported pattern counts'
+      : 'Imported baseline from pattern JSON';
     recomputeWeaknessProfile();
     app.weaknessDrillSession = null;
     app.verificationResult = null;
     renderWeaknessUI();
-    showToast('Pattern profile imported into RAM (replaced imported baseline) — ready for 3 fresh drill lines + Separate Check Line');
+    showToast(
+      hadActiveBaseline
+        ? 'Replaced current baseline with imported pattern counts — ready for 3 targeted drill lines + Separate Check Line'
+        : 'Pattern profile imported into RAM — ready for 3 targeted drill lines + Separate Check Line'
+    );
     return true;
   }
 
@@ -6824,9 +6969,11 @@
           ? `${model.blinks.length} ${model.blinks.length === 1 ? 'blink' : 'blinks'}`
           : 'Keyboard-only';
 
+        const cadenceMetric = model.speedWithheld ? 'Speed: Withheld' : `${model.finalWpm} WPM`;
+
         parts.push(
           `<text class="replay-lane-kicker" x="0" y="${lane1Top + 14}">CADENCE</text>`,
-          `<text class="replay-lane-metric" x="0" y="${lane1Top + 34}">${model.finalWpm} WPM</text>`,
+          `<text class="replay-lane-metric" x="0" y="${lane1Top + 34}">${escapeHtml(cadenceMetric)}</text>`,
           `<text class="replay-lane-sub" x="0" y="${lane1Top + 50}">${escapeHtml(typosLabel)}</text>`,
 
           `<text class="replay-lane-kicker" x="0" y="${lane2Top + 14}">BREATH WAVE</text>`,
@@ -6852,7 +6999,11 @@
       });
 
       // 2. Lane 1: Cadence (WPM) curve + clickable crimson typo markers
-      if (model.wpmSamples.length >= 2) {
+      if (model.speedWithheld) {
+        parts.push(
+          `<text class="replay-empty-label" x="${padL + 6}" y="${((lane1Top + lane1Bot) * 0.5 + 4).toFixed(1)}">Speed: Withheld (multi-char input detected)</text>`
+        );
+      } else if (model.wpmSamples.length >= 2) {
         const wpmPts = model.wpmSamples.map((pt) => ({ x: xOf(pt.t), y: yWpm(pt.wpm) }));
         parts.push(
           `<path d="${buildSmoothSvgPath(wpmPts)}" fill="none" stroke="${pal.ink}" stroke-width="1.8" stroke-linecap="round" />`
@@ -6868,8 +7019,14 @@
 
       model.typos.forEach((tp, idx) => {
         const tx = xOf(tp.t);
-        const wpmAtT = model.evalWpm(tp.t);
-        const wpmVal = wpmAtT !== null ? wpmAtT : tp.wpm !== null ? tp.wpm : (wpmMin + wpmMax) * 0.5;
+        const wpmAtT = model.speedWithheld ? null : model.evalWpm(tp.t);
+        const wpmVal = model.speedWithheld
+          ? (wpmMin + wpmMax) * 0.5
+          : wpmAtT !== null
+            ? wpmAtT
+            : tp.wpm !== null
+              ? tp.wpm
+              : (wpmMin + wpmMax) * 0.5;
         const ty = yWpm(wpmVal);
         parts.push(
           `<circle class="replay-clickable" data-jump-time="${tp.t.toFixed(2)}" cx="${tx.toFixed(1)}" cy="${ty.toFixed(1)}" r="4.8" fill="${pal.error}" stroke="${pal.canvas}" stroke-width="1.5"><title>Jump to typo at ${tp.t.toFixed(1)}s</title></circle>`
@@ -7013,7 +7170,11 @@
     const pulseVal = m.evalPulseDelta(t);
     const activeZone = m.findHoldZone(t);
 
-    const wpmText = wpmVal !== null ? `${Math.round(wpmVal)} wpm` : '-- wpm';
+    const wpmText = m.speedWithheld
+      ? 'Speed: Withheld'
+      : wpmVal !== null
+        ? `${Math.round(wpmVal)} wpm`
+        : '-- wpm';
     let pulseText;
     let pulseClass = '';
     if (pulseVal !== null) {
@@ -7613,6 +7774,7 @@
       const files = dom.patternFileInput.files;
       const file = files && files[0];
       if (!file) return;
+      const importEpoch = app.clearEpoch;
       try {
         const text =
           typeof file.text === 'function'
@@ -7620,8 +7782,16 @@
             : typeof file.content === 'string'
               ? file.content
               : '';
+        if (importEpoch !== app.clearEpoch) {
+          dom.patternFileInput.value = '';
+          return;
+        }
         importPatternProfileFromText(text);
       } catch (_) {
+        if (importEpoch !== app.clearEpoch) {
+          dom.patternFileInput.value = '';
+          return;
+        }
         app.patternErrorMsg = 'Could not read pattern JSON file.';
         syncPatternErrorBanners();
         showToast(app.patternErrorMsg);

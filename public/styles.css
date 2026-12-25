@@ -2473,6 +2473,22 @@ body[data-camera="error"] .subcue-message {
   font-weight: 700;
 }
 
+.pattern-import-status {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: var(--calm-soft);
+  color: var(--forest);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  font-weight: 600;
+}
+
+.pattern-import-status[hidden] {
+  display: none;
+}
+
 .weakness-status-pill {
   display: inline-flex;
   align-items: center;
