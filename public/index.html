@@ -62,6 +62,20 @@
       </nav>
 
       <div class="top-right">
+        <button
+          type="button"
+          class="mobile-controls-toggle"
+          id="mobileControlsToggle"
+          aria-expanded="false"
+          aria-controls="studioControls"
+          title="Toggle passage mode, pacing, and theme controls"
+        >
+          <span id="mobileControlsLabel">Prose</span>
+          <svg class="mobile-controls-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M6 9L12 15L18 9" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+
         <div class="theme-switch seg-pill-group" role="group" aria-label="Studio color theme">
           <span class="seg-thumb" aria-hidden="true"></span>
           <button type="button" class="theme-btn is-active" id="themePaperBtn" data-theme-choice="paper" aria-pressed="true">
@@ -268,6 +282,18 @@
               aria-label="Type the passage shown. Press Alt+N for next passage or Alt+R to reset."
               aria-multiline="true"
             >
+              <textarea
+                id="mobileInputBridge"
+                class="mobile-input-bridge"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
+                inputmode="text"
+                enterkeyhint="enter"
+                aria-label="Soft keyboard typing input"
+                tabindex="-1"
+              ></textarea>
               <div class="caret-halo" id="caretHalo" aria-hidden="true"></div>
               <div class="smooth-caret" id="smoothCaret" aria-hidden="true"></div>
               <div class="runway-text" id="runwayText"></div>
@@ -354,14 +380,14 @@
                 <span class="replay-hero-wpm" id="replayHeroWpm">0 WPM</span>
                 <span class="whisper-sep" aria-hidden="true">·</span>
                 <div class="replay-hero-stats" id="replayHeroStats">
-                  <span>100.0% accuracy</span>
-                  <span class="stat-pipe" aria-hidden="true"></span>
-                  <span>0 breath-holds</span>
+                  <span>100.0% acc</span>
                   <span class="stat-pipe" aria-hidden="true"></span>
                   <span>0 typos</span>
+                  <span class="stat-pipe" aria-hidden="true"></span>
+                  <span class="is-neutral">Breath: Unmeasured</span>
                 </div>
               </div>
-              <p class="replay-subline" id="replaySubline">
+              <p class="replay-subline" id="replaySubline" hidden>
                 Complete a sprint to view recorded typing cadence and breath alignment.
               </p>
             </div>
@@ -440,7 +466,7 @@
                       <circle cx="12" cy="12" r="2.5" fill="currentColor" />
                       <path d="M12 2.5V5M12 19V21.5M2.5 12H5M19 12H21.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
                     </svg>
-                    <span>Drill Rough Phrase</span>
+                    <span id="drillPhraseBtnLabel">Drill Rough Phrase</span>
                   </button>
                   <button type="button" class="btn-primary-studio" id="replayNewSprintBtn">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -466,7 +492,10 @@
               <div class="replay-delta-col">
                 <!-- Attempt 1 vs Attempt 2 Delta (shown when a Drill Retry completes) -->
                 <div class="attempt-delta-panel" id="attemptDeltaPanel" hidden>
-                  <div class="drill-kicker">ATTEMPT 1 VS ATTEMPT 2 DELTA</div>
+                  <div class="delta-head-row">
+                    <div class="drill-kicker" id="attemptDeltaKicker">ATTEMPT 1 VS ATTEMPT 2 · SAME LINE</div>
+                    <span class="delta-span-note" id="attemptDeltaScopeNote"></span>
+                  </div>
                   <div class="delta-grid" id="attemptDeltaGrid"></div>
                 </div>
 
@@ -567,63 +596,63 @@
       </div>
 
       <p class="dialog-lead">
-        KeyCadence runs SmartSpectra locally on your webcam to pair typing cadence with your personal resting baseline. Camera hardware stays off until you explicitly opt in.
+        SmartSpectra runs locally on your webcam after opt-in. Camera hardware stays off until you start a session.
       </p>
 
       <ul class="consent-list">
         <li>
           <span class="consent-icon-disc" aria-hidden="true">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
               <rect x="3" y="6" width="18" height="12" rx="2.5" stroke="currentColor" stroke-width="1.7" />
               <circle cx="12" cy="12" r="2.5" stroke="currentColor" stroke-width="1.7" />
             </svg>
           </span>
           <div>
-            <strong>Local video processing only</strong>
-            <span>Frames stay in transient RAM; zero video, photos, or typed text are written to disk or uploaded.</span>
+            <strong>Local RAM only</strong>
+            <span>Zero video or text saved.</span>
           </div>
         </li>
         <li>
           <span class="consent-icon-disc" aria-hidden="true">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
               <path d="M9 5C9 3.9 9.9 3 11 3H13C14.1 3 15 3.9 15 5V11C15 12.1 14.1 13 13 13H11C9.9 13 9 12.1 9 11V5Z" stroke="currentColor" stroke-width="1.7" />
               <path d="M4 4L20 20" stroke="var(--gold)" stroke-width="1.8" stroke-linecap="round" />
             </svg>
           </span>
           <div>
-            <strong>Video-only · zero microphone</strong>
-            <span>Audio capture is never requested or enabled.</span>
+            <strong>Video-only · no mic</strong>
+            <span>Audio is never requested.</span>
           </div>
         </li>
         <li>
           <span class="consent-icon-disc" aria-hidden="true">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
               <path d="M12 3L4 6.5V11.8C4 16.5 7.4 20.5 12 21.5C16.6 20.5 20 16.5 20 11.8V6.5L12 3Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
               <path d="M9 12L11 14L15 10" stroke="var(--calm-accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
           </span>
           <div>
-            <strong>SDK telemetry off · Presage auth on start</strong>
-            <span>SDK telemetry is disabled — video stays local; your server-side API key authenticates Presage session credits on start.</span>
+            <strong>SDK telemetry off</strong>
+            <span>API key auths credits only.</span>
           </div>
         </li>
         <li>
           <span class="consent-icon-disc" aria-hidden="true">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
               <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.7" />
               <rect x="9.2" y="9.2" width="5.6" height="5.6" rx="1.1" fill="currentColor" />
             </svg>
           </span>
           <div>
-            <strong>One-click stop (Esc) &amp; data control</strong>
-            <span>Press <code>Esc</code> or click <em>Stop Camera</em> anytime for bounded hardware release; <em>Clear Session Data</em> purges RAM &amp; browser buffers (downloaded JSON copies remain on disk until deleted).</span>
+            <strong>Esc stops anytime</strong>
+            <span>Bounded release + RAM clear.</span>
           </div>
         </li>
       </ul>
 
       <label class="consent-checkbox">
         <input type="checkbox" id="consentCheck" autofocus />
-        <span>I consent to local camera capture for this session and understand I can press Esc or click Stop Camera anytime.</span>
+        <span>I consent to local camera capture for this session and know <code>Esc</code> stops the camera anytime.</span>
       </label>
 
       <div class="camera-error-banner consent-error-banner" id="consentCameraError" role="alert" hidden>

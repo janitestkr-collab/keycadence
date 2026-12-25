@@ -7,16 +7,24 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const passages = require('../public/passages.js');
-const { extractRoughPhrase, computeAttemptDelta } = require('../public/app.js');
+const {
+  buildReplayModel,
+  extractRoughPhrase,
+  sliceAttemptToSpan,
+  computeAttemptDelta,
+  hasValidBreathMeasurement,
+} = require('../public/app.js');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(REPO_ROOT, 'public');
 const SRC_DIR = path.join(REPO_ROOT, 'src');
 
-function createStudioVm({ search = '' } = {}) {
+function createStudioVm({ search = '', fetchImpl = null, perfNowFn = null } = {}) {
   const storage = new Map();
   const elements = new Map();
   const windowListeners = new Map();
+  const fetchCalls = [];
+  let syntheticNow = 1000;
 
   function makeEl(id, tag = 'DIV') {
     const listeners = new Map();
@@ -29,6 +37,7 @@ function createStudioVm({ search = '' } = {}) {
       disabled: false,
       checked: false,
       open: false,
+      value: '',
       textContent: '',
       innerHTML: '',
       className: '',
@@ -63,8 +72,10 @@ function createStudioVm({ search = '' } = {}) {
       click() {
         if (!this.disabled) this.dispatchEvent('click', { target: this, preventDefault() {} });
       },
-      focus() {},
-      contains() { return false; },
+      focus() { doc.activeElement = this; },
+      contains(child) {
+        return Boolean(child && child.id === 'drillPhraseBtnLabel' && id === 'drillPhraseBtn');
+      },
       querySelector() { return null; },
       setAttribute(k, v) { attrs.set(k, String(v)); },
       getAttribute(k) { return attrs.get(k) ?? null; },
@@ -84,8 +95,16 @@ function createStudioVm({ search = '' } = {}) {
     };
   }
 
+  const tagMap = {
+    mobileInputBridge: 'TEXTAREA',
+    customTextInput: 'TEXTAREA',
+    consentDialog: 'DIALOG',
+    customPasteDialog: 'DIALOG',
+    consentCheck: 'INPUT',
+  };
+
   const getEl = (id) => {
-    if (!elements.has(id)) elements.set(id, makeEl(id));
+    if (!elements.has(id)) elements.set(id, makeEl(id, tagMap[id] || 'DIV'));
     return elements.get(id);
   };
 
@@ -118,6 +137,7 @@ function createStudioVm({ search = '' } = {}) {
 
   const win = {
     location: { search },
+    innerWidth: 1280,
     devicePixelRatio: 1,
     document: doc,
     localStorage: {
@@ -144,21 +164,37 @@ function createStudioVm({ search = '' } = {}) {
     localStorage: win.localStorage,
     navigator: {},
     URLSearchParams,
-    performance: { now: () => 1000 },
+    performance: {
+      now: () => (typeof perfNowFn === 'function' ? perfNowFn() : syntheticNow),
+    },
     requestAnimationFrame: win.requestAnimationFrame,
     cancelAnimationFrame: win.cancelAnimationFrame,
     setTimeout,
     clearTimeout,
     setInterval: () => 0,
     clearInterval() {},
-    fetch: async () => ({ ok: true, status: 200, async json() { return { ok: true, ownerToken: 'tok_ui' }; } }),
+    fetch: async (url, init = {}) => {
+      fetchCalls.push({ url, init });
+      if (typeof fetchImpl === 'function') return fetchImpl(url, init);
+      return { ok: true, status: 200, async json() { return { ok: true, ownerToken: 'tok_ui' }; } };
+    },
     KEYCADENCE_PASSAGES: passages,
     console,
   });
 
   const appSrc = fs.readFileSync(path.join(PUBLIC_DIR, 'app.js'), 'utf8');
   vm.runInContext(appSrc, ctx);
-  return { win, doc, getEl, storage, colorSchemeMeta, documentElement };
+  return {
+    win,
+    doc,
+    getEl,
+    storage,
+    colorSchemeMeta,
+    documentElement,
+    fetchCalls,
+    setNow(ms) { syntheticNow = ms; },
+    flushMicrotasks: () => new Promise((r) => setImmediate(r)),
+  };
 }
 
 test('Curated passage library exposes 20 clean ASCII passages (10 prose + 10 code) with wrap-around cycling', () => {
@@ -245,14 +281,32 @@ test('Replay cinema wiring: Play/Pause disc, 1x/2x speed, rough phrase isolation
   );
   assert.ok(roughCode && roughCode.isCode === true && roughCode.text.includes('stable'));
 
-  // Attempt 1 vs Attempt 2 delta calculation
+  // Attempt 1 vs Attempt 2 delta calculation when BOTH attempts have valid breath measurement
   const delta = computeAttemptDelta(
-    { finalWpm: 62, finalAcc: 94.0, peakPulseDeltaBpm: 7.4, cameraUsed: true, holdZones: [{ start: 5, end: 12 }] },
-    { finalWpm: 71, finalAcc: 98.5, peakPulseDeltaBpm: 2.1, cameraUsed: true, holdZones: [] }
+    {
+      finalWpm: 62,
+      finalAcc: 94.0,
+      peakPulseDeltaBpm: 7.4,
+      cameraUsed: true,
+      breathMeasured: true,
+      breathCoverageRatio: 0.95,
+      holdZones: [{ start: 5, end: 12 }],
+    },
+    {
+      finalWpm: 71,
+      finalAcc: 98.5,
+      peakPulseDeltaBpm: 2.1,
+      cameraUsed: true,
+      breathMeasured: true,
+      breathCoverageRatio: 0.95,
+      holdZones: [],
+    }
   );
   assert.equal(delta.speed.delta, 9);
   assert.equal(delta.accuracy.delta, 4.5);
   assert.equal(delta.peakPulseDelta.delta, -5.3);
+  assert.equal(delta.breathHolds.measured, true);
+  assert.equal(delta.breathHolds.status, 'cleared');
   assert.equal(delta.breathHolds.delta, -1);
 
   // Code replay highlights exact '(' bracket typo (never f.ok) and labels drill as ROUGH CODE LINE
@@ -282,7 +336,6 @@ test('Preview studio coherence: tension clock, preview CTA label, RAM breath-rat
   );
 
   // Verify buildReplayModel stores its own breathRateBpm per historical sprint instead of leaking live state
-  const { buildReplayModel } = require('../public/app.js');
   const histModel = buildReplayModel(
     {
       mode: 'prose',
@@ -305,6 +358,299 @@ test('Preview studio coherence: tension clock, preview CTA label, RAM breath-rat
   assert.equal(appSrc.includes(legacyPhrase), false);
   assert.ok(serverSrc.includes('aura cleared automatically'));
   assert.ok(appSrc.includes('aura cleared'));
+});
+
+test('Unmeasured breath coverage never displays Cleared, 1->0, or 0 breath-holds in replay or delta', () => {
+  const fullBreath = Array.from({ length: 21 }, (_, i) => ({ t: i, value: Math.sin(i * 0.6) }));
+  const attempt1 = buildReplayModel({
+    mode: 'code',
+    cameraUsed: true,
+    durationSec: 20.0,
+    restingBaseBpm: 68,
+    finalWpm: 64,
+    finalAcc: 95.0,
+    breathTrace: fullBreath,
+    holdZones: [{ start: 6.0, end: 12.5, durationSec: 6.5, clearedBy: 'live_exhale' }],
+    typos: [{ t: 10.0, wpm: 60, cursor: 42 }],
+  });
+  assert.equal(attempt1.breathMeasured, true);
+
+  // Synthetic Attempt 2: camera ON, 0s valid breath coverage (breathTrace empty)
+  const attempt2Unmeasured = buildReplayModel({
+    mode: 'code',
+    cameraUsed: true,
+    durationSec: 12.0,
+    restingBaseBpm: 68,
+    finalWpm: 72,
+    finalAcc: 99.0,
+    breathTrace: [],
+    holdZones: [],
+    typos: [],
+  });
+  assert.equal(attempt2Unmeasured.breathMeasured, false);
+  assert.equal(hasValidBreathMeasurement(attempt2Unmeasured), false);
+  assert.equal(attempt2Unmeasured.sublineText.includes('0 breath-hold'), false);
+  assert.ok(attempt2Unmeasured.sublineText.toLowerCase().includes('unmeasured'));
+  assert.equal(attempt2Unmeasured.insights.exhaleText.includes('no exhale reset was needed'), false);
+
+  const deltaUnmeasured = computeAttemptDelta(attempt1, attempt2Unmeasured);
+  assert.equal(deltaUnmeasured.breathHolds.measured, false);
+  assert.equal(deltaUnmeasured.breathHolds.status, 'unmeasured');
+  assert.equal(deltaUnmeasured.breathHolds.delta, null);
+  assert.ok(deltaUnmeasured.breathHolds.reason.includes('No valid breath signal'));
+
+  // Camera OFF attempt also stays Unmeasured
+  const attempt2CamOff = buildReplayModel({
+    mode: 'code',
+    cameraUsed: false,
+    durationSec: 11.0,
+    finalWpm: 74,
+    finalAcc: 100.0,
+    breathTrace: [],
+    holdZones: [],
+    typos: [],
+  });
+  const deltaCamOff = computeAttemptDelta(attempt1, attempt2CamOff);
+  assert.equal(deltaCamOff.breathHolds.measured, false);
+  assert.equal(deltaCamOff.breathHolds.status, 'unmeasured');
+  assert.equal(deltaCamOff.breathHolds.delta, null);
+});
+
+test('Esc stops active or starting camera FIRST even when Custom Paste dialog is open, then closes modal', async () => {
+  const vmEnv = createStudioVm({
+    fetchImpl: async (url) => {
+      if (url === '/api/session/claim') {
+        return { ok: true, status: 200, async json() { return { ok: true, ownerToken: 'tok_esc_custom' }; } };
+      }
+      if (url === '/api/camera/start') {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true, state: { cameraState: 'active', cameraActive: true, state: 'calm' } };
+          },
+        };
+      }
+      if (url === '/api/camera/stop') {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true, state: { cameraState: 'off', cameraActive: false, state: 'calm' } };
+          },
+        };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    },
+  });
+  await vmEnv.flushMicrotasks();
+
+  // Start camera via Consent dialog
+  vmEnv.getEl('consentCheck').checked = true;
+  vmEnv.getEl('consentCheck').dispatchEvent('change');
+  await vmEnv.getEl('confirmCameraBtn').click();
+  await vmEnv.flushMicrotasks();
+  assert.equal(vmEnv.doc.body.dataset.camera, 'on');
+
+  // Open Custom Paste modal while camera is active
+  const customDlg = vmEnv.getEl('customPasteDialog');
+  customDlg.showModal();
+  assert.equal(customDlg.open, true);
+
+  // Track exact order: /api/camera/stop MUST be initiated BEFORE customPasteDialog.close()
+  const order = [];
+  const origClose = customDlg.close.bind(customDlg);
+  customDlg.close = () => {
+    order.push(`close(stopsSoFar=${vmEnv.fetchCalls.filter((c) => c.url === '/api/camera/stop').length})`);
+    origClose();
+  };
+
+  vmEnv.win.dispatchEvent('keydown', { key: 'Escape', preventDefault() {} });
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  assert.equal(customDlg.open, false, 'Custom Paste dialog must close on Esc');
+  assert.equal(order[0], 'close(stopsSoFar=1)', 'Camera stop request must fire BEFORE closing Custom Paste modal');
+  assert.equal(vmEnv.fetchCalls.filter((c) => c.url === '/api/camera/stop').length, 1);
+  assert.equal(vmEnv.doc.body.dataset.camera, 'off');
+
+  // Also verify native dialog 'cancel' event on customPasteDialog stops an active camera
+  vmEnv.getEl('consentCheck').checked = true;
+  vmEnv.getEl('consentCheck').dispatchEvent('change');
+  await vmEnv.getEl('confirmCameraBtn').click();
+  await vmEnv.flushMicrotasks();
+  assert.equal(vmEnv.doc.body.dataset.camera, 'on');
+  customDlg.showModal();
+  customDlg.dispatchEvent('cancel', {});
+  await vmEnv.flushMicrotasks();
+  assert.equal(vmEnv.fetchCalls.filter((c) => c.url === '/api/camera/stop').length, 2);
+});
+
+test('Same-span retry delta slices Attempt 1 strictly to [startChar, endChar) so other-line typos never affect delta', () => {
+  const codeText = passages.code[0].text;
+  const line1Text = 'const stable = batch.filter((f) => f.ok && f.deltaMs <= 42);';
+  const startChar = codeText.indexOf(line1Text);
+  const endChar = startChar + line1Text.length;
+
+  // Build deterministic keyTimeline across all 3 lines (0.15s per char)
+  const makeTimeline = (extraOtherLineErrors) => {
+    const timeline = [];
+    const typos = [];
+    let t = 0;
+    for (let i = 0; i < codeText.length; i++) {
+      if (i > 0 && codeText[i - 1] === '\n' && codeText[i] === ' ') continue;
+      if (i > 1 && codeText[i - 2] === '\n' && codeText[i - 1] === ' ' && codeText[i] === ' ') continue;
+      const inLine1 = i >= startChar && i < endChar;
+      const isTargetTypo = i === startChar + 27; // '(' inside line 1
+      const isOtherLineTypo = !inLine1 && extraOtherLineErrors.includes(i);
+      const wrong = isTargetTypo || isOtherLineTypo;
+      timeline.push({ t: +t.toFixed(2), cursor: i, wrong });
+      if (wrong) typos.push({ t: +t.toFixed(2), wpm: 62, cursor: i });
+      t += 0.15;
+    }
+    return { timeline, typos, totalSec: +t.toFixed(2) };
+  };
+
+  const runCleanOthers = makeTimeline([]);
+  const runNoisyOthers = makeTimeline([2, 5, 11, 18, 25, endChar + 5, endChar + 14, endChar + 28]);
+
+  const modelCleanOthers = buildReplayModel(
+    { mode: 'code', cameraUsed: false, durationSec: runCleanOthers.totalSec, finalWpm: 72, finalAcc: 99.4, typos: runCleanOthers.typos },
+    { passageText: codeText, keyTimeline: runCleanOthers.timeline, typos: runCleanOthers.typos }
+  );
+  const modelNoisyOthers = buildReplayModel(
+    { mode: 'code', cameraUsed: false, durationSec: runNoisyOthers.totalSec, finalWpm: 65, finalAcc: 92.0, typos: runNoisyOthers.typos },
+    { passageText: codeText, keyTimeline: runNoisyOthers.timeline, typos: runNoisyOthers.typos }
+  );
+
+  // Extract rough phrase from line 1 typo
+  const rough = extractRoughPhrase(codeText, [{ t: 14.0, cursor: startChar + 27 }], [], runCleanOthers.timeline);
+  assert.equal(rough.text, line1Text);
+  assert.equal(rough.startChar, startChar);
+  assert.equal(rough.endChar, endChar);
+
+  // Attempt 2: typing ONLY line1Text cleanly in 0.11s per char (0 typos)
+  const retryTimeline = Array.from({ length: line1Text.length }, (_, i) => ({
+    t: +(i * 0.11).toFixed(2),
+    cursor: i,
+    wrong: false,
+  }));
+  const attempt2 = buildReplayModel(
+    { mode: 'code', cameraUsed: false, durationSec: +(line1Text.length * 0.11).toFixed(2), finalWpm: 92, finalAcc: 100, typos: [] },
+    { passageText: line1Text, keyTimeline: retryTimeline, typos: [] }
+  );
+
+  const deltaClean = computeAttemptDelta(modelCleanOthers, attempt2, { span: rough });
+  const deltaNoisy = computeAttemptDelta(modelNoisyOthers, attempt2, { span: rough });
+
+  assert.ok(deltaClean && deltaNoisy);
+  assert.equal(deltaClean.sameSpan, true);
+  assert.equal(deltaClean.typos.from, 1);
+  assert.equal(deltaClean.typos.to, 0);
+  assert.equal(deltaClean.typos.delta, -1);
+  assert.deepEqual(deltaNoisy, deltaClean, 'Typos on other lines MUST NOT alter same-span Attempt 1 vs Attempt 2 delta');
+
+  // Incomplete Attempt 1 span MUST NOT produce a bogus delta
+  const incompleteModel = buildReplayModel(
+    { mode: 'code', cameraUsed: false, durationSec: 5.0, finalWpm: 70, finalAcc: 98, typos: [] },
+    { passageText: codeText, keyTimeline: runCleanOthers.timeline.slice(0, 15) }
+  );
+  assert.equal(sliceAttemptToSpan(incompleteModel, rough).valid, false);
+  assert.equal(computeAttemptDelta(incompleteModel, attempt2, { span: rough }), null);
+});
+
+test('Keyboard-only Sample Preview -> Try this line now -> Attempt 1 -> Retry Attempt 2 runs with 0 fetches and neutral Unmeasured breath', async () => {
+  let nowMs = 10000;
+  const vmEnv = createStudioVm({ search: '?preview=replay', perfNowFn: () => nowMs });
+  const { win, getEl, fetchCalls } = vmEnv;
+
+  // Sample Preview has ONE compact stat row (replaySubline hidden) and an ACTIVE Try button
+  assert.equal(getEl('replaySubline').hidden, true, 'Duplicate replay subline must stay hidden');
+  assert.equal(getEl('drillPhraseBtn').hidden, false);
+  assert.equal(getEl('drillPhraseBtn').disabled, false, 'Sample Preview Try button must be active');
+  assert.equal(getEl('drillPhraseBtnLabel').textContent, 'Try this line now (Keyboard)');
+
+  // Click Try this line now -> clean keyboard Attempt 1 on that exact line (zero sample numbers inherited)
+  getEl('drillPhraseBtn').click();
+  const targetLine = 'const stable = batch.filter((f) => f.ok && f.deltaMs <= 42);';
+  assert.equal(getEl('typingStage').hidden, false);
+  assert.equal(getEl('drillBanner').hidden, false);
+  assert.ok(getEl('drillBannerLabel').textContent.includes('ATTEMPT 1'));
+
+  // Type Attempt 1 with 1 typo at index 27 ('(' -> 'x')
+  for (let i = 0; i < targetLine.length; i++) {
+    nowMs += 140;
+    const key = i === 27 ? 'x' : targetLine[i];
+    win.dispatchEvent('keydown', { key, preventDefault() {} });
+  }
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  // Attempt 1 Replay: no sample metrics inherited, no delta panel yet, Breath is Unmeasured (never 0 breath-holds)
+  assert.equal(getEl('replayStage').hidden, false);
+  assert.equal(getEl('attemptDeltaPanel').hidden, true);
+  assert.equal(getEl('replayHeroStats').innerHTML.includes('0 breath-holds'), false);
+  assert.ok(getEl('replayHeroStats').innerHTML.includes('Unmeasured'));
+  assert.equal(getEl('drillPhraseBtnLabel').textContent, 'Retry This Line (Attempt 2)');
+
+  // Click Retry This Line (Attempt 2) and type cleanly faster (0 typos)
+  getEl('drillPhraseBtn').click();
+  assert.ok(getEl('drillBannerLabel').textContent.includes('ATTEMPT 2'));
+  for (let i = 0; i < targetLine.length; i++) {
+    nowMs += 100;
+    win.dispatchEvent('keydown', { key: targetLine[i], preventDefault() {} });
+  }
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  // Attempt 2 Replay: same-line delta panel visible with 1 -> 0 typos and neutral Unmeasured breath (NEVER Cleared)
+  assert.equal(getEl('attemptDeltaPanel').hidden, false);
+  const deltaHtml = getEl('attemptDeltaGrid').innerHTML;
+  assert.ok(deltaHtml.includes('Line Typos'));
+  assert.ok(deltaHtml.includes('1 → <strong>0</strong>'));
+  assert.ok(deltaHtml.includes('Unmeasured'));
+  assert.equal(deltaHtml.includes('Cleared'), false, 'Keyboard-only retry must NEVER display Cleared');
+  assert.equal(fetchCalls.length, 0, 'Sample Preview keyboard try must emit ZERO server fetch calls');
+});
+
+test('Mobile soft-keyboard beforeinput/input bridge and collapsed header toggle work cleanly', () => {
+  const vmEnv = createStudioVm();
+  const { doc, getEl } = vmEnv;
+  const bridge = getEl('mobileInputBridge');
+
+  // Toggle mobile header controls open -> closed
+  const toggleBtn = getEl('mobileControlsToggle');
+  toggleBtn.click();
+  assert.equal(doc.body.dataset.mobileControls, 'open');
+  assert.equal(toggleBtn.getAttribute('aria-expanded'), 'true');
+  toggleBtn.click();
+  assert.equal(doc.body.dataset.mobileControls, 'closed');
+  assert.equal(toggleBtn.getAttribute('aria-expanded'), 'false');
+
+  // Soft keyboard beforeinput insertText advances cursor & clears bridge value
+  bridge.focus();
+  let prevented = false;
+  bridge.dispatchEvent('beforeinput', {
+    inputType: 'insertText',
+    data: 'Ste',
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true);
+  assert.equal(bridge.value, '');
+  assert.ok(getEl('sprintClockMeta').textContent.includes('3 /'));
+
+  // Soft keyboard IME input fallback (without beforeinput) advances cursor & purges bridge value
+  bridge.value = 'ady';
+  bridge.dispatchEvent('input', { inputType: 'insertText' });
+  assert.equal(bridge.value, '', 'Bridge textarea must be cleared immediately (rawTextStored: false)');
+  assert.ok(getEl('sprintClockMeta').textContent.includes('6 /'));
+
+  // Soft keyboard backspace via beforeinput decrements cursor
+  bridge.dispatchEvent('beforeinput', {
+    inputType: 'deleteContentBackward',
+    preventDefault() {},
+  });
+  assert.ok(getEl('sprintClockMeta').textContent.includes('5 /'));
 });
 
 test('Public assets and source files contain zero forbidden internal strings, local paths, or external font CDNs', () => {

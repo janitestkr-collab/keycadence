@@ -114,9 +114,92 @@
     return out;
   }
 
+  function computeValidBreathCoverage(breathTrace, startSec = null, endSec = null) {
+    if (!Array.isArray(breathTrace) || breathTrace.length === 0) {
+      return { validCoverageSec: 0, validCount: 0 };
+    }
+    const hasBounds =
+      typeof startSec === 'number' &&
+      Number.isFinite(startSec) &&
+      typeof endSec === 'number' &&
+      Number.isFinite(endSec) &&
+      endSec > startSec;
+
+    let validCoverageSec = 0;
+    let validCount = 0;
+    let segStartT = null;
+    let prevValidT = null;
+
+    const flushSegment = () => {
+      if (segStartT === null || prevValidT === null) return;
+      if (hasBounds) {
+        const s = Math.max(segStartT, startSec);
+        const e = Math.min(prevValidT, endSec);
+        if (e > s) validCoverageSec += e - s;
+      } else {
+        validCoverageSec += Math.max(0, prevValidT - segStartT);
+      }
+      segStartT = null;
+      prevValidT = null;
+    };
+
+    for (const pt of breathTrace) {
+      if (!pt || typeof pt.t !== 'number' || !Number.isFinite(pt.t)) continue;
+      const isBreak =
+        pt.break === true ||
+        pt.gap === true ||
+        (pt.norm === null && pt.value === null) ||
+        (pt.norm !== undefined ? pt.norm === null || !Number.isFinite(pt.norm) : pt.value === null || !Number.isFinite(pt.value));
+      if (isBreak) {
+        flushSegment();
+        continue;
+      }
+      if (!hasBounds || (pt.t >= startSec - 0.75 && pt.t <= endSec + 0.75)) {
+        validCount += 1;
+      }
+      if (prevValidT !== null && pt.t - prevValidT > 1.5) {
+        flushSegment();
+        segStartT = pt.t;
+      } else if (segStartT === null) {
+        segStartT = pt.t;
+      }
+      prevValidT = pt.t;
+    }
+    flushSegment();
+    return { validCoverageSec, validCount };
+  }
+
+  function hasValidBreathMeasurement(attempt) {
+    if (!attempt || !attempt.cameraUsed) return false;
+    if (typeof attempt.breathMeasured === 'boolean') return attempt.breathMeasured;
+    const ratio =
+      typeof attempt.breathCoverageRatio === 'number' && Number.isFinite(attempt.breathCoverageRatio)
+        ? attempt.breathCoverageRatio
+        : null;
+    const covSec =
+      typeof attempt.breathValidCoverageSec === 'number' && Number.isFinite(attempt.breathValidCoverageSec)
+        ? attempt.breathValidCoverageSec
+        : null;
+    const dur =
+      typeof attempt.actualDurationSec === 'number' &&
+      Number.isFinite(attempt.actualDurationSec) &&
+      attempt.actualDurationSec > 0
+        ? attempt.actualDurationSec
+        : typeof attempt.durationSec === 'number' &&
+            Number.isFinite(attempt.durationSec) &&
+            attempt.durationSec > 0
+          ? attempt.durationSec
+          : 0;
+    if (ratio === null || ratio < 0.5) return false;
+    const minSec = dur > 0 ? Math.min(3.0, dur * 0.5) : 3.0;
+    if (covSec !== null) return covSec >= minSec;
+    if (dur > 0) return ratio * dur >= minSec;
+    return true;
+  }
+
   function extractRoughPhrase(passageText, typos = [], holdZones = [], keyTimeline = []) {
-    const text = String(passageText || '').trim();
-    if (!text) return null;
+    const rawText = String(passageText || '');
+    if (!rawText.trim()) return null;
     const typoList = Array.isArray(typos) ? typos : [];
     const holdList = Array.isArray(holdZones) ? holdZones : [];
     const timeline = Array.isArray(keyTimeline) ? keyTimeline : [];
@@ -138,15 +221,47 @@
       }
     }
 
-    // 2. Next prefer densest typo cluster
+    // 2. Next prefer the roughest line (multiline code) or densest typo cluster (prose)
     if (targetCursor === null && typoList.length > 0) {
       let bestTypo = typoList[0];
       let bestDensity = 0;
-      for (const tp of typoList) {
-        const nearby = typoList.filter((other) => Math.abs(other.t - tp.t) <= 3.5).length;
-        if (nearby > bestDensity) {
-          bestDensity = nearby;
-          bestTypo = tp;
+      if (rawText.includes('\n')) {
+        const lineEndOffsets = [];
+        let off = 0;
+        for (const ln of rawText.split('\n')) {
+          lineEndOffsets.push(off + ln.length);
+          off += ln.length + 1;
+        }
+        const lineOfCursor = (c) => {
+          const clamped = Math.max(0, Math.min(rawText.length - 1, c || 0));
+          for (let i = 0; i < lineEndOffsets.length; i++) {
+            if (clamped <= lineEndOffsets[i]) return i;
+          }
+          return lineEndOffsets.length - 1;
+        };
+        const lineCounts = new Map();
+        for (const tp of typoList) {
+          const li = lineOfCursor(tp.cursor);
+          lineCounts.set(li, (lineCounts.get(li) || 0) + 1);
+        }
+        let bestLineCount = 0;
+        for (const tp of typoList) {
+          const lc = lineCounts.get(lineOfCursor(tp.cursor)) || 0;
+          const nearby = typoList.filter((other) => Math.abs(other.t - tp.t) <= 3.5).length;
+          if (lc > bestLineCount || (lc === bestLineCount && nearby > bestDensity)) {
+            bestLineCount = lc;
+            bestDensity = nearby;
+            bestTypo = tp;
+          }
+        }
+        bestDensity = Math.max(bestDensity, bestLineCount);
+      } else {
+        for (const tp of typoList) {
+          const nearby = typoList.filter((other) => Math.abs(other.t - tp.t) <= 3.5).length;
+          if (nearby > bestDensity) {
+            bestDensity = nearby;
+            bestTypo = tp;
+          }
         }
       }
       targetCursor = typeof bestTypo.cursor === 'number' ? bestTypo.cursor : 0;
@@ -173,34 +288,60 @@
         }
         targetCursor = closest.cursor;
       } else {
-        targetCursor = Math.floor(text.length * 0.45);
+        targetCursor = Math.floor(rawText.length * 0.45);
       }
     }
 
-    const clampedCursor = Math.max(0, Math.min(text.length - 1, targetCursor || 0));
+    const clampedCursor = Math.max(0, Math.min(rawText.length - 1, targetCursor || 0));
 
-    // Multiline code: extract the exact rough line (trim leading indent, keep readable context)
-    if (text.includes('\n')) {
-      const lines = text.split('\n');
+    // Multiline code: extract the exact rough line with exact character boundaries [startChar, endChar)
+    if (rawText.includes('\n')) {
+      const rawLines = rawText.split('\n');
+      const lineSpans = [];
       let offset = 0;
+      for (let i = 0; i < rawLines.length; i++) {
+        const line = rawLines[i];
+        const leadWs = line.length - line.trimStart().length;
+        const trailWs = line.length - line.trimEnd().length;
+        const trimmed = line.trim();
+        lineSpans.push({
+          rawStart: offset,
+          rawEnd: offset + line.length,
+          trimStart: offset + leadWs,
+          trimEnd: Math.max(offset + leadWs, offset + line.length - trailWs),
+          trimmed,
+        });
+        offset += line.length + 1;
+      }
+
       let targetLineIdx = 0;
-      for (let i = 0; i < lines.length; i++) {
-        const lineEnd = offset + lines[i].length;
-        if (clampedCursor <= lineEnd || i === lines.length - 1) {
+      for (let i = 0; i < lineSpans.length; i++) {
+        if (clampedCursor <= lineSpans[i].rawEnd || i === lineSpans.length - 1) {
           targetLineIdx = i;
           break;
         }
-        offset = lineEnd + 1;
       }
-      let picked = lines[targetLineIdx].trim();
-      if (picked.length < 18 && targetLineIdx + 1 < lines.length) {
-        picked = `${picked}\n${lines[targetLineIdx + 1].trim()}`;
-      } else if (picked.length < 18 && targetLineIdx > 0) {
-        picked = `${lines[targetLineIdx - 1].trim()}\n${picked}`;
+
+      let startLineIdx = targetLineIdx;
+      let endLineIdx = targetLineIdx;
+      if (lineSpans[targetLineIdx].trimmed.length < 18 && targetLineIdx + 1 < lineSpans.length) {
+        endLineIdx = targetLineIdx + 1;
+      } else if (lineSpans[targetLineIdx].trimmed.length < 18 && targetLineIdx > 0) {
+        startLineIdx = targetLineIdx - 1;
       }
+
+      const picked = lineSpans
+        .slice(startLineIdx, endLineIdx + 1)
+        .map((l) => l.trimmed)
+        .join('\n');
+      const startChar = lineSpans[startLineIdx].trimStart;
+      const endChar = lineSpans[endLineIdx].trimEnd;
       const words = picked.split(/\s+/).filter(Boolean);
       return {
         text: picked,
+        startChar,
+        endChar,
+        charLength: picked.length,
         wordCount: words.length,
         reason,
         anchorSec,
@@ -208,11 +349,11 @@
       };
     }
 
-    // Prose / single-line: extract a clean 6-12 word window centered around targetCursor
+    // Prose / single-line: extract a clean 6-10 word window with exact boundaries [startChar, endChar)
     const wordTokens = [];
     const re = /\S+/g;
     let m;
-    while ((m = re.exec(text)) !== null) {
+    while ((m = re.exec(rawText)) !== null) {
       wordTokens.push({ word: m[0], start: m.index, end: m.index + m[0].length });
     }
     if (wordTokens.length === 0) return null;
@@ -237,9 +378,14 @@
       startIdx = Math.max(0, endIdx - targetLen);
     }
 
-    const sliceText = text.slice(wordTokens[startIdx].start, wordTokens[endIdx - 1].end).trim();
+    const startChar = wordTokens[startIdx].start;
+    const endChar = wordTokens[endIdx - 1].end;
+    const sliceText = rawText.slice(startChar, endChar).trim();
     return {
       text: sliceText,
+      startChar,
+      endChar,
+      charLength: sliceText.length,
       wordCount: endIdx - startIdx,
       reason,
       anchorSec,
@@ -247,36 +393,260 @@
     };
   }
 
-  function computeAttemptDelta(attempt1, attempt2) {
-    if (!attempt1 || !attempt2) return null;
-    const wpm1 = Math.round(attempt1.finalWpm || 0);
-    const wpm2 = Math.round(attempt2.finalWpm || 0);
-    const acc1 = +(attempt1.finalAcc ?? 100).toFixed(1);
-    const acc2 = +(attempt2.finalAcc ?? 100).toFixed(1);
+  function countNonIndentSpanChars(passageText, startChar, endChar, fallbackLen = 0) {
+    if (typeof passageText !== 'string' || !passageText.length) {
+      return Math.max(0, fallbackLen || endChar - startChar);
+    }
+    const rawSlice = passageText.slice(Math.max(0, startChar), Math.min(passageText.length, endChar));
+    if (!rawSlice.length) return Math.max(0, fallbackLen);
+    // Code mode auto-indents leading spaces after '\n'
+    return rawSlice.replace(/\n[ ]+/g, '\n').length;
+  }
 
-    const hasPulse =
-      typeof attempt1.peakPulseDeltaBpm === 'number' &&
-      Number.isFinite(attempt1.peakPulseDeltaBpm) &&
-      typeof attempt2.peakPulseDeltaBpm === 'number' &&
-      Number.isFinite(attempt2.peakPulseDeltaBpm);
+  function sliceAttemptToSpan(attemptModel, span) {
+    if (!attemptModel || attemptModel.isPreview || !span) {
+      return { valid: false, reason: 'no_baseline_span' };
+    }
+    const startChar = Number(span.startChar);
+    const endChar = Number(span.endChar);
+    if (!Number.isFinite(startChar) || !Number.isFinite(endChar) || endChar <= startChar) {
+      return { valid: false, reason: 'invalid_span_range' };
+    }
 
-    const hasHolds = Boolean(attempt1.cameraUsed && attempt2.cameraUsed);
-    const holds1 = Array.isArray(attempt1.holdZones) ? attempt1.holdZones.length : 0;
-    const holds2 = Array.isArray(attempt2.holdZones) ? attempt2.holdZones.length : 0;
+    const timeline = Array.isArray(attemptModel.keyTimeline) ? attemptModel.keyTimeline : [];
+    const spanEvents = timeline
+      .filter(
+        (ev) =>
+          ev &&
+          typeof ev.t === 'number' &&
+          Number.isFinite(ev.t) &&
+          typeof ev.cursor === 'number' &&
+          Number.isFinite(ev.cursor) &&
+          ev.cursor >= startChar &&
+          ev.cursor < endChar
+      )
+      .sort((a, b) => a.t - b.t);
+
+    const expectedChars = countNonIndentSpanChars(
+      attemptModel.passageText,
+      startChar,
+      endChar,
+      typeof span.text === 'string' ? span.text.length : endChar - startChar
+    );
+    const distinctCursors = new Set(spanEvents.map((ev) => ev.cursor)).size;
+    const minRequiredCursors = Math.max(2, Math.floor(expectedChars * 0.75));
+    if (spanEvents.length < 2 || distinctCursors < minRequiredCursors) {
+      return { valid: false, reason: 'incomplete_span' };
+    }
+
+    const spanStartSec = spanEvents[0].t;
+    const spanEndSec = spanEvents[spanEvents.length - 1].t;
+    const durationSec = +Math.max(0.1, spanEndSec - spanStartSec).toFixed(2);
+
+    const allTypos = Array.isArray(attemptModel.typos) ? attemptModel.typos : [];
+    const hasTypoCursors = allTypos.some((tp) => tp && typeof tp.cursor === 'number' && Number.isFinite(tp.cursor));
+    const spanTypos = hasTypoCursors
+      ? allTypos.filter(
+          (tp) => tp && typeof tp.cursor === 'number' && tp.cursor >= startChar && tp.cursor < endChar
+        )
+      : spanEvents
+          .filter((ev) => ev.wrong)
+          .map((ev) => ({ t: ev.t, wpm: null, cursor: ev.cursor }));
+
+    const typoCount = spanTypos.length;
+    const totalKeystrokes = Math.max(1, spanEvents.length);
+    const finalAcc = +Math.max(0, ((totalKeystrokes - typoCount) / totalKeystrokes) * 100).toFixed(1);
+    const finalWpm = Math.round((expectedChars / 5) / Math.max(0.01, durationSec / 60));
+
+    const holdZones = Array.isArray(attemptModel.holdZones)
+      ? attemptModel.holdZones.filter(
+          (z) =>
+            z &&
+            typeof z.start === 'number' &&
+            typeof z.end === 'number' &&
+            z.end >= spanStartSec &&
+            z.start <= spanEndSec
+        )
+      : [];
+
+    const cameraUsed = Boolean(attemptModel.cameraUsed);
+    let breathValidCoverageSec = 0;
+    let breathCoverageRatio = 0;
+    let breathMeasured = false;
+
+    if (cameraUsed) {
+      const cov = computeValidBreathCoverage(attemptModel.breathTrace || [], spanStartSec, spanEndSec);
+      breathValidCoverageSec = +cov.validCoverageSec.toFixed(2);
+      breathCoverageRatio = durationSec > 0 ? +Math.min(1, cov.validCoverageSec / durationSec).toFixed(3) : 0;
+      const minSec = Math.min(2.0, durationSec * 0.5);
+      breathMeasured = Boolean(
+        cov.validCount >= 2 && durationSec > 0 && breathCoverageRatio >= 0.5 && cov.validCoverageSec >= minSec
+      );
+    }
+
+    let peakPulseDeltaBpm = null;
+    if (cameraUsed && Array.isArray(attemptModel.pulseDeltaSamples)) {
+      const spanPulse = attemptModel.pulseDeltaSamples.filter(
+        (s) =>
+          s &&
+          typeof s.t === 'number' &&
+          s.t >= spanStartSec &&
+          s.t <= spanEndSec &&
+          typeof s.deltaBpm === 'number' &&
+          Number.isFinite(s.deltaBpm)
+      );
+      if (spanPulse.length > 0) {
+        peakPulseDeltaBpm = +Math.max(...spanPulse.map((s) => s.deltaBpm)).toFixed(1);
+      }
+    }
 
     return {
+      valid: true,
+      startChar,
+      endChar,
+      spanStartSec,
+      spanEndSec,
+      durationSec,
+      actualDurationSec: durationSec,
+      charLength: expectedChars,
+      typoCount,
+      typos: spanTypos,
+      finalWpm,
+      finalAcc,
+      cameraUsed,
+      holdZones,
+      breathValidCoverageSec,
+      breathCoverageRatio,
+      breathMeasured,
+      peakPulseDeltaBpm,
+    };
+  }
+
+  function computeAttemptDelta(attempt1, attempt2, options = {}) {
+    if (!attempt1 || !attempt2) return null;
+
+    const span = options && options.span ? options.span : attempt2.drillSpan || null;
+    let base1 = attempt1;
+    let base2 = attempt2;
+    let sameSpan = false;
+    let spanRange = null;
+
+    if (
+      span &&
+      typeof span.startChar === 'number' &&
+      typeof span.endChar === 'number' &&
+      span.endChar > span.startChar
+    ) {
+      const sliced1 = sliceAttemptToSpan(attempt1, span);
+      if (!sliced1.valid) return null;
+      base1 = sliced1;
+      sameSpan = true;
+      spanRange = {
+        startChar: sliced1.startChar,
+        endChar: sliced1.endChar,
+        charLength: sliced1.charLength,
+      };
+
+      const a2Text = typeof attempt2.passageText === 'string' ? attempt2.passageText : '';
+      const a2SpanEnd = a2Text.length > 0 ? a2Text.length : sliced1.charLength;
+      const sliced2 = sliceAttemptToSpan(attempt2, {
+        startChar: 0,
+        endChar: a2SpanEnd,
+        text: a2Text,
+      });
+      if (sliced2.valid) {
+        base2 = sliced2;
+      }
+    }
+
+    const dur1 =
+      typeof base1.actualDurationSec === 'number' && Number.isFinite(base1.actualDurationSec)
+        ? +base1.actualDurationSec.toFixed(2)
+        : typeof base1.durationSec === 'number' && Number.isFinite(base1.durationSec)
+          ? +base1.durationSec.toFixed(2)
+          : null;
+    const dur2 =
+      typeof base2.actualDurationSec === 'number' && Number.isFinite(base2.actualDurationSec)
+        ? +base2.actualDurationSec.toFixed(2)
+        : typeof base2.durationSec === 'number' && Number.isFinite(base2.durationSec)
+          ? +base2.durationSec.toFixed(2)
+          : null;
+
+    const typos1 =
+      typeof base1.typoCount === 'number'
+        ? base1.typoCount
+        : Array.isArray(base1.typos)
+          ? base1.typos.length
+          : 0;
+    const typos2 =
+      typeof base2.typoCount === 'number'
+        ? base2.typoCount
+        : Array.isArray(base2.typos)
+          ? base2.typos.length
+          : 0;
+
+    const wpm1 = Math.round(base1.finalWpm || 0);
+    const wpm2 = Math.round(base2.finalWpm || 0);
+    const acc1 = +(base1.finalAcc ?? 100).toFixed(1);
+    const acc2 = +(base2.finalAcc ?? 100).toFixed(1);
+
+    const hasPulse =
+      Boolean(base1.cameraUsed && base2.cameraUsed) &&
+      typeof base1.peakPulseDeltaBpm === 'number' &&
+      Number.isFinite(base1.peakPulseDeltaBpm) &&
+      typeof base2.peakPulseDeltaBpm === 'number' &&
+      Number.isFinite(base2.peakPulseDeltaBpm);
+
+    const breath1Measured = hasValidBreathMeasurement(base1);
+    const breath2Measured = hasValidBreathMeasurement(base2);
+    const bothBreathMeasured = breath1Measured && breath2Measured;
+    const holds1 = Array.isArray(base1.holdZones) ? base1.holdZones.length : 0;
+    const holds2 = Array.isArray(base2.holdZones) ? base2.holdZones.length : 0;
+
+    return {
+      sameSpan,
+      spanRange,
+      duration:
+        dur1 !== null && dur2 !== null
+          ? { from: dur1, to: dur2, delta: +(dur2 - dur1).toFixed(2) }
+          : null,
+      typos: { from: typos1, to: typos2, delta: typos2 - typos1 },
       speed: { from: wpm1, to: wpm2, delta: wpm2 - wpm1 },
       accuracy: { from: acc1, to: acc2, delta: +(acc2 - acc1).toFixed(1) },
       peakPulseDelta: hasPulse
         ? {
-            from: +attempt1.peakPulseDeltaBpm.toFixed(1),
-            to: +attempt2.peakPulseDeltaBpm.toFixed(1),
-            delta: +(attempt2.peakPulseDeltaBpm - attempt1.peakPulseDeltaBpm).toFixed(1),
+            measured: true,
+            from: +base1.peakPulseDeltaBpm.toFixed(1),
+            to: +base2.peakPulseDeltaBpm.toFixed(1),
+            delta: +(base2.peakPulseDeltaBpm - base1.peakPulseDeltaBpm).toFixed(1),
           }
         : null,
-      breathHolds: hasHolds
-        ? { from: holds1, to: holds2, delta: holds2 - holds1 }
-        : null,
+      breathHolds: bothBreathMeasured
+        ? {
+            measured: true,
+            status:
+              holds2 === 0 && holds1 > 0
+                ? 'cleared'
+                : holds2 < holds1
+                  ? 'improved'
+                  : holds2 === holds1
+                    ? 'unchanged'
+                    : 'increased',
+            from: holds1,
+            to: holds2,
+            delta: holds2 - holds1,
+          }
+        : {
+            measured: false,
+            status: 'unmeasured',
+            reason:
+              !base1.cameraUsed || !base2.cameraUsed
+                ? 'No valid breath signal (camera off)'
+                : 'No valid breath signal',
+            from: null,
+            to: null,
+            delta: null,
+          },
     };
   }
 
@@ -619,31 +989,18 @@
             : null,
     };
 
-    let breathValidCoverageSec = 0;
-    let segStartT = null;
-    let prevValidT = null;
-    for (const pt of breathTrace) {
-      if (pt.norm === null) {
-        if (segStartT !== null && prevValidT !== null) {
-          breathValidCoverageSec += Math.max(0, prevValidT - segStartT);
-        }
-        segStartT = null;
-        prevValidT = null;
-      } else {
-        if (prevValidT !== null && pt.t - prevValidT > 1.5) {
-          breathValidCoverageSec += Math.max(0, prevValidT - segStartT);
-          segStartT = pt.t;
-        } else if (segStartT === null) {
-          segStartT = pt.t;
-        }
-        prevValidT = pt.t;
-      }
-    }
-    if (segStartT !== null && prevValidT !== null) {
-      breathValidCoverageSec += Math.max(0, prevValidT - segStartT);
-    }
+    const breathCov = computeValidBreathCoverage(breathTrace);
+    const breathValidCoverageSec = breathCov.validCoverageSec;
     const breathCoverageRatio =
       actualDurationSec > 0 ? Math.min(1, breathValidCoverageSec / actualDurationSec) : 0;
+    const minMeasuredBreathSec = actualDurationSec > 0 ? Math.min(3.0, actualDurationSec * 0.5) : 3.0;
+    const breathMeasured = Boolean(
+      cameraUsed &&
+        validBreathCount >= 3 &&
+        actualDurationSec > 0 &&
+        breathCoverageRatio >= 0.5 &&
+        breathValidCoverageSec >= minMeasuredBreathSec
+    );
     const hasFullBreathCoverage =
       validBreathCount >= 3 && actualDurationSec > 0 && breathCoverageRatio >= 0.85;
     const coveragePct = Math.round(breathCoverageRatio * 100);
@@ -672,12 +1029,15 @@
       if (hasFullBreathCoverage) {
         headlineHtml = `Steady breath across the full sprint (${coveragePct}% valid coverage, ${validCovSecStr}/${totalDurStr}s) — <em>0 breath-hold zones</em> recorded.`;
         headlineText = `Steady breath across the full sprint (${coveragePct}% valid coverage, ${validCovSecStr}/${totalDurStr}s) — 0 breath-hold zones recorded.`;
+      } else if (breathMeasured) {
+        headlineHtml = `Sprint complete at <em>${finalWpm} wpm</em> — ${coveragePct}% valid breath coverage (${validCovSecStr}/${totalDurStr}s); 0 holds recorded in measured span.`;
+        headlineText = `Sprint complete at ${finalWpm} wpm — ${coveragePct}% valid breath coverage (${validCovSecStr}/${totalDurStr}s); 0 holds recorded in measured span.`;
       } else if (validBreathCount > 0 && breathCoverageRatio > 0) {
-        headlineHtml = `Sprint complete at <em>${finalWpm} wpm</em> — ${coveragePct}% valid breath coverage (${validCovSecStr}/${totalDurStr}s); 0 holds recorded.`;
-        headlineText = `Sprint complete at ${finalWpm} wpm — ${coveragePct}% valid breath coverage (${validCovSecStr}/${totalDurStr}s); 0 holds recorded.`;
+        headlineHtml = `Sprint complete at <em>${finalWpm} wpm</em> — breath unmeasured (${coveragePct}% valid signal, ${validCovSecStr}/${totalDurStr}s).`;
+        headlineText = `Sprint complete at ${finalWpm} wpm — breath unmeasured (${coveragePct}% valid signal, ${validCovSecStr}/${totalDurStr}s).`;
       } else {
-        headlineHtml = `Sprint complete at <em>${finalWpm} wpm</em> while breath baseline finished calibrating.`;
-        headlineText = `Sprint complete at ${finalWpm} wpm while breath baseline finished calibrating.`;
+        headlineHtml = `Sprint complete at <em>${finalWpm} wpm</em> — breath unmeasured (no valid breath signal).`;
+        headlineText = `Sprint complete at ${finalWpm} wpm — breath unmeasured (no valid breath signal).`;
       }
     } else if (leadTimeSec !== null && leadTimeSec > 0) {
       const noun = typosInPrimaryHold.length > 1 ? 'the typo cluster' : 'the typo';
@@ -713,9 +1073,17 @@
         subPartsHtml.push(`Peak <strong>${pStr} bpm</strong>`);
         subPartsText.push(`Peak ${pStr} bpm`);
       }
-      const zWord = holdZones.length === 1 ? 'breath-hold zone' : 'breath-hold zones';
-      subPartsHtml.push(`${holdZones.length} ${zWord}`);
-      subPartsText.push(`${holdZones.length} ${zWord}`);
+      if (holdZones.length > 0) {
+        const zWord = holdZones.length === 1 ? 'breath-hold zone' : 'breath-hold zones';
+        subPartsHtml.push(`${holdZones.length} ${zWord}`);
+        subPartsText.push(`${holdZones.length} ${zWord}`);
+      } else if (breathMeasured) {
+        subPartsHtml.push('0 breath-hold zones');
+        subPartsText.push('0 breath-hold zones');
+      } else {
+        subPartsHtml.push('Breath: Unmeasured (no valid breath signal)');
+        subPartsText.push('Breath: Unmeasured (no valid breath signal)');
+      }
     } else {
       subPartsHtml.push('Camera off (keyboard-only)');
       subPartsText.push('Camera off (keyboard-only)');
@@ -743,15 +1111,18 @@
       timingHtml = `<strong>${tensionCues.length} short tension ${tensionCues.length === 1 ? 'cue' : 'cues'}</strong> (${cue.durationSec.toFixed(1)}s${pulseClause}) occurred without crossing the full 6.0s breath-hold threshold.`;
       timingText = `${tensionCues.length} short tension ${tensionCues.length === 1 ? 'cue' : 'cues'} (${cue.durationSec.toFixed(1)}s${pulseClause}) occurred without crossing the full 6.0s breath-hold threshold.`;
     } else if (holdZones.length === 0) {
-      if (!hasFullBreathCoverage) {
-        if (validBreathCount > 0 && breathCoverageRatio > 0) {
-          timingHtml = `Valid breath trace covered <strong>${coveragePct}% of the sprint</strong> (${validCovSecStr}/${totalDurStr}s) with zero breath-hold zones detected.`;
-          timingText = `Valid breath trace covered ${coveragePct}% of the sprint (${validCovSecStr}/${totalDurStr}s) with zero breath-hold zones detected.`;
-        } else {
-          timingHtml =
-            'Breath trace was still warming up during this sprint. Stay seated through the 30s chest warm-up on the next sprint to track breath-hold timing.';
-          timingText = timingHtml;
-        }
+      if (!breathMeasured) {
+        timingHtml =
+          validBreathCount > 0 && breathCoverageRatio > 0
+            ? `Breath signal was unmeasured across most of the sprint (<strong>${coveragePct}% valid signal</strong>, ${validCovSecStr}/${totalDurStr}s), so breath-hold timing could not be evaluated.`
+            : 'No valid breath signal locked during this sprint (unmeasured). Stay seated through the 30s chest warm-up on the next sprint to track breath-hold timing.';
+        timingText =
+          validBreathCount > 0 && breathCoverageRatio > 0
+            ? `Breath signal was unmeasured across most of the sprint (${coveragePct}% valid signal, ${validCovSecStr}/${totalDurStr}s), so breath-hold timing could not be evaluated.`
+            : 'No valid breath signal locked during this sprint (unmeasured). Stay seated through the 30s chest warm-up on the next sprint to track breath-hold timing.';
+      } else if (!hasFullBreathCoverage) {
+        timingHtml = `Valid breath trace covered <strong>${coveragePct}% of the sprint</strong> (${validCovSecStr}/${totalDurStr}s) with zero breath-hold zones detected in that span.`;
+        timingText = `Valid breath trace covered ${coveragePct}% of the sprint (${validCovSecStr}/${totalDurStr}s) with zero breath-hold zones detected in that span.`;
       } else if (typos.length === 0) {
         timingHtml =
           'Zero breath-hold zones and zero typos — breathing trace stayed smooth from start to finish.';
@@ -802,7 +1173,11 @@
       exhaleHtml = `Short tension cue (${cue.durationSec.toFixed(1)}s, below the 6.0s hold threshold) cleared at <strong>${cue.end.toFixed(1)}s</strong> via ${escapeHtml(clearLabel)}.`;
       exhaleText = `Short tension cue (${cue.durationSec.toFixed(1)}s, below the 6.0s hold threshold) cleared at ${cue.end.toFixed(1)}s via ${clearLabel}.`;
     } else if (holdZones.length === 0) {
-      if (exhaleResets.length > 0) {
+      if (!breathMeasured) {
+        exhaleHtml =
+          'Breath was unmeasured during this sprint (no valid breath signal), so breath-holds and exhale resets could not be evaluated.';
+        exhaleText = exhaleHtml;
+      } else if (exhaleResets.length > 0) {
         const lastReset = exhaleResets[exhaleResets.length - 1];
         exhaleHtml = `An exhale reset occurred at <strong>${lastReset.t.toFixed(1)}s</strong> before any hold crossed the 6.0s threshold.`;
         exhaleText = `An exhale reset occurred at ${lastReset.t.toFixed(1)}s before any hold crossed the 6.0s threshold.`;
@@ -1005,7 +1380,9 @@
           : null,
       durationSec,
       actualDurationSec,
+      breathValidCoverageSec: +breathValidCoverageSec.toFixed(1),
       breathCoverageRatio: +breathCoverageRatio.toFixed(3),
+      breathMeasured,
       breathRateBpm,
       restingBaseBpm,
       peakPulseDeltaBpm,
@@ -1049,7 +1426,9 @@
       buildReplayModel,
       sampleSeriesAt,
       extractRoughPhrase,
+      sliceAttemptToSpan,
       computeAttemptDelta,
+      hasValidBreathMeasurement,
     };
   }
 
@@ -1117,8 +1496,8 @@
       mode: 'code',
       proseCursor: 118,
       codeCursor: 98,
-      proseWrongIndices: [92, 95, 108],
-      codeWrongIndices: [92],
+      proseWrongIndices: [108],
+      codeWrongIndices: [26],
       elapsedSec: 17.3,
       wpm: 68,
       acc: 97.4,
@@ -1213,7 +1592,9 @@
       fps: 29,
       durationSec: REPLAY_FIXTURE.durationSec,
       actualDurationSec: REPLAY_FIXTURE.durationSec,
+      breathValidCoverageSec: REPLAY_FIXTURE.durationSec,
       breathCoverageRatio: 1,
+      breathMeasured: true,
       breathRateBpm: null,
       restingBaseBpm: REPLAY_FIXTURE.restingBaseBpm,
       peakPulseDeltaBpm: 3.8,
@@ -1492,8 +1873,14 @@
     drillActive: false,
     drillText: '',
     drillIsCode: false,
+    drillAttemptNumber: 0,
+    drillSpan: null,
     drillBaselineAttempt: null,
     lastAttemptDelta: null,
+    localInteractiveSession: false,
+    rafRunning: false,
+    mobileControlsOpen: false,
+    lastBeforeInputAt: 0,
 
     // In-memory 5-sprint RAM history rail (never persisted to disk)
     ramHistory: [],
@@ -1602,6 +1989,7 @@
     typingStage: document.getElementById('typingStage'),
     replayStage: document.getElementById('replayStage'),
     typingRunway: document.getElementById('typingRunway'),
+    mobileInputBridge: document.getElementById('mobileInputBridge'),
     runwayText: document.getElementById('runwayText'),
     smoothCaret: document.getElementById('smoothCaret'),
     caretHalo: document.getElementById('caretHalo'),
@@ -1631,6 +2019,8 @@
 
     themePaperBtn: document.getElementById('themePaperBtn'),
     themeObsidianBtn: document.getElementById('themeObsidianBtn'),
+    mobileControlsToggle: document.getElementById('mobileControlsToggle'),
+    mobileControlsLabel: document.getElementById('mobileControlsLabel'),
 
     preflightStrip: document.getElementById('preflightStrip'),
     preflightLens: document.getElementById('preflightLens'),
@@ -1693,7 +2083,10 @@
     drillKicker: document.getElementById('drillKicker'),
     drillPhraseQuote: document.getElementById('drillPhraseQuote'),
     drillPhraseBtn: document.getElementById('drillPhraseBtn'),
+    drillPhraseBtnLabel: document.getElementById('drillPhraseBtnLabel'),
     attemptDeltaPanel: document.getElementById('attemptDeltaPanel'),
+    attemptDeltaKicker: document.getElementById('attemptDeltaKicker'),
+    attemptDeltaScopeNote: document.getElementById('attemptDeltaScopeNote'),
     attemptDeltaGrid: document.getElementById('attemptDeltaGrid'),
     ramHistoryRail: document.getElementById('ramHistoryRail'),
     ramHistoryCount: document.getElementById('ramHistoryCount'),
@@ -1900,6 +2293,38 @@
     showToast(`Next passage · ${app.activePassageTitle}`);
   }
 
+  function syncMobileControlsLabel() {
+    if (!dom.mobileControlsLabel) return;
+    const modeTitle =
+      app.passageMode === 'code'
+        ? 'Code'
+        : app.passageMode === 'custom'
+          ? 'Custom'
+          : 'Prose';
+    const paceTitle =
+      app.sprintMode === '45s'
+        ? '45s'
+        : app.sprintMode === '60s'
+          ? '60s'
+          : app.sprintMode === 'zen'
+            ? 'Zen'
+            : '';
+    dom.mobileControlsLabel.textContent = paceTitle ? `${modeTitle} · ${paceTitle}` : modeTitle;
+  }
+
+  function setMobileControlsOpen(open) {
+    app.mobileControlsOpen = Boolean(open);
+    if (dom.body && dom.body.dataset) {
+      dom.body.dataset.mobileControls = app.mobileControlsOpen ? 'open' : 'closed';
+    }
+    if (dom.mobileControlsToggle) {
+      dom.mobileControlsToggle.setAttribute('aria-expanded', String(app.mobileControlsOpen));
+    }
+    if (app.mobileControlsOpen) {
+      requestAnimationFrame(() => syncSegmentedThumbs());
+    }
+  }
+
   function syncModeTabUI() {
     if (dom.modeButtons && typeof dom.modeButtons.forEach === 'function') {
       dom.modeButtons.forEach((b) => {
@@ -1918,6 +2343,7 @@
     if (dom.body && dom.body.dataset) {
       dom.body.dataset.sprintMode = app.sprintMode;
     }
+    syncMobileControlsLabel();
     syncSegmentedThumbs();
   }
 
@@ -2162,6 +2588,15 @@
     if (dom.drillBanner) {
       dom.drillBanner.hidden = !app.drillActive;
     }
+    if (dom.drillBannerLabel && app.drillActive) {
+      if (app.drillAttemptNumber === 1 || !app.drillBaselineAttempt) {
+        dom.drillBannerLabel.textContent =
+          'KEYBOARD LINE PRACTICE · ATTEMPT 1 — Type this exact line once to set your clean baseline (zero sample metrics inherited)';
+      } else {
+        dom.drillBannerLabel.textContent =
+          'SAME-LINE RETRY · ATTEMPT 2 — Compare time, typos, and cadence strictly on this exact line';
+      }
+    }
     updateSprintClockMeta();
   }
 
@@ -2170,7 +2605,7 @@
     const text = getActiveText();
     const limitSec = getTimedLimitSec();
     const elapsedSec =
-      previewMode && typeof app.previewElapsedSec === 'number'
+      previewMode && !app.localInteractiveSession && typeof app.previewElapsedSec === 'number'
         ? app.previewElapsedSec
         : app.sprintStartMs
           ? Math.max(0, (performance.now() - app.sprintStartMs) / 1000)
@@ -2668,6 +3103,8 @@
     if (!options.keepDrill) {
       app.drillActive = false;
       app.drillText = '';
+      app.drillAttemptNumber = 0;
+      app.drillSpan = null;
     }
     app.cursor = 0;
     app.wrongSet.clear();
@@ -2685,6 +3122,7 @@
     app.multiplier = 1.0;
     app.wpm = 0;
     app.acc = 100.0;
+    if (dom.mobileInputBridge) dom.mobileInputBridge.value = '';
     if (!app.cameraOn) {
       app.baselineBpm = null;
       app.pulseDelta = null;
@@ -2721,9 +3159,11 @@
     if (app.sprintCompleting) return;
     app.sprintCompleting = true;
     const wasDrill = app.drillActive;
+    const completedDrillAttemptNum = app.drillAttemptNumber;
+    const completedDrillSpan = app.drillSpan ? { ...app.drillSpan } : null;
     const completedPassage = getActiveText();
     const actualDurationSec = app.sprintStartMs
-      ? +Math.max(0.5, (performance.now() - app.sprintStartMs) / 1000).toFixed(1)
+      ? +Math.max(0.2, (performance.now() - app.sprintStartMs) / 1000).toFixed(2)
       : 0;
     const apiMode = getApiPassageMode();
 
@@ -2809,17 +3249,28 @@
           : null,
     };
     const model = buildReplayModel(exportData, replayInputTyping);
-    model.isDrillRetry = wasDrill;
+    model.isDrillRetry = wasDrill && Boolean(app.drillBaselineAttempt);
+    model.isLinePracticeAttempt1 = wasDrill && !app.drillBaselineAttempt;
+    model.drillSpan = completedDrillSpan;
 
     if (wasDrill && app.drillBaselineAttempt) {
-      app.lastAttemptDelta = computeAttemptDelta(app.drillBaselineAttempt, model);
-      model.attemptDelta = app.lastAttemptDelta;
+      const computedDelta = computeAttemptDelta(app.drillBaselineAttempt, model, {
+        span: completedDrillSpan,
+      });
+      app.lastAttemptDelta = computedDelta;
+      model.attemptDelta = computedDelta;
+      if (!computedDelta) {
+        model.isDrillRetry = false;
+        model.isLinePracticeAttempt1 = true;
+      }
     } else {
       app.lastAttemptDelta = null;
       app.drillBaselineAttempt = null;
     }
     app.drillActive = false;
     app.drillText = '';
+    app.drillAttemptNumber = 0;
+    app.drillSpan = null;
 
     // Append to 5-sprint transient RAM history rail (never written to disk)
     app.sprintCounter += 1;
@@ -2843,8 +3294,10 @@
           ? `${syncErrorMessage} — showing typing-only summary`
           : 'Could not sync replay with local server — showing typing-only summary'
       );
-    } else if (wasDrill) {
-      showToast('Drill Attempt 2 complete — compare Attempt 1 vs Attempt 2 delta');
+    } else if (model.attemptDelta) {
+      showToast('Attempt 2 complete — same-line Attempt 1 vs Attempt 2 comparison ready');
+    } else if (model.isLinePracticeAttempt1 || completedDrillAttemptNum === 1) {
+      showToast('Attempt 1 baseline recorded — click Retry This Line (Attempt 2) to compare');
     } else {
       showToast('Sprint complete — Composure Replay ready');
     }
@@ -3160,6 +3613,8 @@
     app.sprintCounter = 0;
     app.drillActive = false;
     app.drillText = '';
+    app.drillAttemptNumber = 0;
+    app.drillSpan = null;
     app.drillBaselineAttempt = null;
     app.lastAttemptDelta = null;
     app.activeRoughPhrase = null;
@@ -3199,10 +3654,11 @@
     if (dom.replayHeroWpm) dom.replayHeroWpm.textContent = '0 WPM';
     if (dom.replayHeroStats) {
       dom.replayHeroStats.innerHTML =
-        '<span>100.0% accuracy</span><span class="stat-pipe" aria-hidden="true"></span><span>0 breath-holds</span><span class="stat-pipe" aria-hidden="true"></span><span>0 typos</span>';
+        '<span>100.0% acc</span><span class="stat-pipe" aria-hidden="true"></span><span>0 typos</span><span class="stat-pipe" aria-hidden="true"></span><span class="is-neutral">Breath: Unmeasured</span>';
     }
     if (dom.replayHeadline) dom.replayHeadline.textContent = 'Sprint Composure Replay';
     if (dom.replaySubline) {
+      dom.replaySubline.hidden = true;
       dom.replaySubline.textContent = 'Complete a sprint to view recorded typing cadence and breath alignment.';
     }
     if (dom.replayPhrasePreview) dom.replayPhrasePreview.textContent = '';
@@ -3277,11 +3733,18 @@
   }
 
   /* ========================================================================
-     Live Keyboard Typing Interaction (WCAG Non-Trapping + Code Auto-Indent)
+     Live Keyboard & Soft-Keyboard Typing Interaction (WCAG Non-Trapping)
      ======================================================================== */
   function isInteractiveControlFocused() {
     const active = document.activeElement;
-    if (!active || active === document.body || active === dom.typingRunway) return false;
+    if (
+      !active ||
+      active === document.body ||
+      active === dom.typingRunway ||
+      active === dom.mobileInputBridge
+    ) {
+      return false;
+    }
     const tag = active.tagName;
     return tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
   }
@@ -3293,20 +3756,132 @@
     }
   }
 
+  function stopCameraOnEscapeFirst() {
+    const mustStop = shouldSendCameraStop();
+    invalidatePendingStartAttempt();
+    if (!previewMode && mustStop) {
+      requestCameraStop();
+    }
+    return mustStop;
+  }
+
+  function handleBackspaceAction() {
+    if (app.state === 'replay' || app.sprintCompleting) return;
+    if (app.cursor > 0) {
+      app.cursor -= 1;
+      while (app.cursor > 0 && app.autoIndentSet.has(app.cursor)) {
+        app.autoIndentSet.delete(app.cursor);
+        app.cursor -= 1;
+      }
+      app.wrongSet.delete(app.cursor);
+      renderRunway();
+    }
+  }
+
+  function handleEnterAction() {
+    if (app.state === 'replay' || app.sprintCompleting) return false;
+    const text = getActiveText();
+    const expected = text[app.cursor];
+    if (expected === '\n') {
+      recordCharacterInput('\n', true);
+      return true;
+    }
+    if (app.liveTypedCount >= 20) {
+      finishLiveSprint();
+      return true;
+    }
+    return false;
+  }
+
+  function handleSoftInputText(rawText) {
+    if (app.state === 'replay' || app.sprintCompleting || typeof rawText !== 'string' || !rawText.length) {
+      return;
+    }
+    const normalized = rawText.replace(/\r\n?/g, '\n');
+    for (const ch of normalized) {
+      if (app.state === 'replay' || app.sprintCompleting) break;
+      if (ch === '\n') {
+        handleEnterAction();
+        continue;
+      }
+      const expected = getActiveText()[app.cursor];
+      if (expected === '\n' && ch === ' ') {
+        recordCharacterInput('\n', true);
+      } else {
+        recordCharacterInput(ch, false);
+      }
+    }
+  }
+
+  function handleMobileBeforeInput(e) {
+    if (app.state === 'replay') return;
+    if ((dom.consentDialog && dom.consentDialog.open) || (dom.customPasteDialog && dom.customPasteDialog.open)) {
+      return;
+    }
+    const type = e && typeof e.inputType === 'string' ? e.inputType : '';
+    if (type === 'deleteContentBackward') {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      app.lastBeforeInputAt = performance.now();
+      handleBackspaceAction();
+      if (dom.mobileInputBridge) dom.mobileInputBridge.value = '';
+      return;
+    }
+    if (type === 'insertLineBreak' || type === 'insertParagraph') {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      app.lastBeforeInputAt = performance.now();
+      handleEnterAction();
+      if (dom.mobileInputBridge) dom.mobileInputBridge.value = '';
+      return;
+    }
+    if (
+      (type === 'insertText' || type === 'insertReplacementText' || type === 'insertFromPaste') &&
+      typeof e.data === 'string' &&
+      e.data.length > 0
+    ) {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      app.lastBeforeInputAt = performance.now();
+      handleSoftInputText(e.data);
+      if (dom.mobileInputBridge) dom.mobileInputBridge.value = '';
+    }
+  }
+
+  function handleMobileInput(e) {
+    if (!dom.mobileInputBridge) return;
+    if (app.state === 'replay') {
+      dom.mobileInputBridge.value = '';
+      return;
+    }
+    if ((dom.consentDialog && dom.consentDialog.open) || (dom.customPasteDialog && dom.customPasteDialog.open)) {
+      dom.mobileInputBridge.value = '';
+      return;
+    }
+    const type = e && typeof e.inputType === 'string' ? e.inputType : '';
+    const val = dom.mobileInputBridge.value || '';
+    dom.mobileInputBridge.value = '';
+    if (val.length > 0) {
+      handleSoftInputText(val);
+      return;
+    }
+    if (type === 'deleteContentBackward' && performance.now() - app.lastBeforeInputAt > 40) {
+      handleBackspaceAction();
+    } else if (
+      (type === 'insertLineBreak' || type === 'insertParagraph') &&
+      performance.now() - app.lastBeforeInputAt > 40
+    ) {
+      handleEnterAction();
+    }
+  }
+
   function handleTypingKey(e) {
-    // One-click camera stop switch (Esc) works even when Consent dialog is open or Start POST is in flight
+    // One-click camera stop switch (Esc) MUST stop/cancel any active camera/SDK capture FIRST
+    // even when Custom Paste or Consent modal is open, then close any open modal.
     if (e.key === 'Escape') {
+      stopCameraOnEscapeFirst();
       if (dom.customPasteDialog && dom.customPasteDialog.open) {
         dom.customPasteDialog.close();
-        return;
       }
-      const mustStop = shouldSendCameraStop();
-      invalidatePendingStartAttempt();
       if (dom.consentDialog && dom.consentDialog.open) {
         dom.consentDialog.close();
-      }
-      if (!previewMode && mustStop) {
-        requestCameraStop();
       }
       return;
     }
@@ -3369,37 +3944,32 @@
     if (isInteractiveControlFocused()) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
 
+    // Ignore mobile IME composition placeholders so beforeinput/input handles them cleanly
+    if (e.key === 'Unidentified' || e.key === 'Process' || e.isComposing) return;
+
     const text = getActiveText();
     const expected = text[app.cursor];
 
     // In multiline Code mode, pressing Enter at a newline advances naturally & skips leading indent spaces
     if (e.key === 'Enter' && expected === '\n') {
       e.preventDefault();
-      recordCharacterInput('\n', true);
+      handleEnterAction();
       return;
     }
 
     if (e.key === 'Enter' && app.liveTypedCount >= 20) {
       e.preventDefault();
-      finishLiveSprint();
+      handleEnterAction();
       return;
     }
 
     if (e.key === 'Backspace') {
       e.preventDefault();
-      if (app.cursor > 0) {
-        app.cursor -= 1;
-        while (app.cursor > 0 && app.autoIndentSet.has(app.cursor)) {
-          app.autoIndentSet.delete(app.cursor);
-          app.cursor -= 1;
-        }
-        app.wrongSet.delete(app.cursor);
-        renderRunway();
-      }
+      handleBackspaceAction();
       return;
     }
 
-    if (e.key.length === 1) {
+    if (typeof e.key === 'string' && e.key.length === 1) {
       e.preventDefault();
       // Also allow Space to comfortably advance across newline in code snippets if desired
       if (expected === '\n' && e.key === ' ') {
@@ -3420,6 +3990,9 @@
     const isSprintStart = !app.sprintStartMs;
     if (isSprintStart) {
       app.sprintStartMs = nowPerf;
+      if (app.mobileControlsOpen) {
+        setMobileControlsOpen(false);
+      }
       // Typing immediately auto-folds Pre-Flight strip into the compact corner ring
       if (app.cameraOn && app.state === 'calibrating' && !app.calibrationSkipped) {
         app.calibrationSkipped = true;
@@ -3732,7 +4305,13 @@
         }
         ctx.font = '400 11px "SF Pro Text", "Segoe UI", system-ui, sans-serif';
         ctx.fillStyle = pal.ash;
-        ctx.fillText('Camera off · enable camera anytime for live chest breath & pulse cadence', padL + 2, midY - 10);
+        ctx.fillText(
+          w < 420
+            ? 'Camera off · enable camera for live breath & pulse'
+            : 'Camera off · enable camera anytime for live chest breath & pulse cadence',
+          padL + 2,
+          midY - 10
+        );
       }
       ctx.restore();
       return;
@@ -4072,7 +4651,7 @@
      Interactive Replay Cinema (3-Lane Synced SVG + Playhead + Drill + RAM Rail)
      ======================================================================== */
   function getActiveReplayModel() {
-    if (previewMode === 'replay') {
+    if (previewMode === 'replay' && !app.localInteractiveSession) {
       if (!app.replayModel || !app.replayModel.isPreview) {
         app.replayModel = buildPreviewReplayModel();
         app.scrubTimeSec = app.replayModel.initialScrubTimeSec;
@@ -4124,35 +4703,44 @@
         `<span>${typosCount} ${typosCount === 1 ? 'typo' : 'typos'}</span>`,
       ];
       if (model.cameraUsed && model.peakPulseDeltaBpm !== null) {
-        parts.push(`<span class="is-amber">Pulse Δ ${formatSignedBpm(model.peakPulseDeltaBpm)} bpm</span>`);
+        const baseNote =
+          model.restingBaseBpm !== null ? ` (${Math.round(model.restingBaseBpm)} base)` : '';
+        parts.push(
+          `<span class="is-amber">Pulse Δ ${formatSignedBpm(model.peakPulseDeltaBpm)} bpm${baseNote}</span>`
+        );
       }
-      if (model.cameraUsed) {
-        const holdSummary =
-          holdsCount > 0
-            ? `${holdsCount} ${holdsCount === 1 ? 'hold' : 'holds'} (${model.holdZones[0].durationSec.toFixed(1)}s)`
-            : '0 breath-holds';
-        parts.push(`<span class="${holdsCount > 0 ? 'is-amber' : 'is-calm'}">${holdSummary}</span>`);
+      if (!model.cameraUsed) {
+        parts.push('<span class="is-neutral">Breath: Unmeasured (camera off)</span>');
+      } else if (holdsCount > 0) {
+        const holdSummary = `${holdsCount} ${holdsCount === 1 ? 'hold' : 'holds'} (${model.holdZones[0].durationSec.toFixed(1)}s)`;
+        parts.push(`<span class="is-amber">${holdSummary}</span>`);
+      } else if (model.breathMeasured) {
+        parts.push('<span class="is-calm">0 breath-holds</span>');
       } else {
-        parts.push('<span>0 breath-holds</span>');
+        parts.push('<span class="is-neutral">Breath: Unmeasured (no valid breath signal)</span>');
       }
       if (model.cameraUsed && model.timingSequence && model.timingSequence.primaryExhaleSec !== null) {
-        parts.push(`<span class="is-calm">Exhale reset ${model.timingSequence.primaryExhaleSec.toFixed(1)}s</span>`);
+        parts.push(`<span class="is-calm">Exhale ${model.timingSequence.primaryExhaleSec.toFixed(1)}s</span>`);
       }
       dom.replayHeroStats.innerHTML = parts.join('<span class="stat-pipe" aria-hidden="true"></span>');
     }
 
     if (dom.replayHeadline) dom.replayHeadline.innerHTML = model.headlineHtml;
     if (dom.replaySubline) {
-      dom.replaySubline.innerHTML =
-        app.cameraState === 'error'
-          ? model.sublineHtml.replace(/Camera off/gi, 'Camera error (teardown unconfirmed)')
-          : app.cameraState === 'stopping'
-            ? model.sublineHtml.replace(/Camera off/gi, 'Stopping camera (waiting for release)')
-            : app.cameraState === 'starting'
-              ? model.sublineHtml.replace(/Camera off/gi, 'Starting camera (waiting for worker)')
-              : app.cameraState === 'active'
-                ? model.sublineHtml.replace(/Camera off/gi, 'Camera active')
-                : model.sublineHtml;
+      // Single compact stat row in Replay header: keep secondary subline hidden unless surfacing
+      // a non-duplicate fallback or camera lifecycle notice.
+      let noticeText = '';
+      if (model.isFallback) {
+        noticeText = 'Typing-only fallback — server replay sync failed.';
+      } else if (app.cameraState === 'error') {
+        noticeText = 'Camera error — hardware teardown unconfirmed. Press Esc or Retry Stop.';
+      } else if (app.cameraState === 'stopping') {
+        noticeText = 'Stopping camera — waiting for confirmed hardware release.';
+      } else if (app.cameraState === 'starting') {
+        noticeText = 'Starting local camera — waiting for worker confirmation.';
+      }
+      dom.replaySubline.hidden = !noticeText;
+      dom.replaySubline.textContent = noticeText;
     }
     if (dom.insightTiming) dom.insightTiming.innerHTML = model.insights.timingHtml;
     if (dom.insightExhale) {
@@ -4172,28 +4760,60 @@
 
   function renderDrillAndDeltaSection(model) {
     if (!model) return;
-    const rough = extractRoughPhrase(model.passageText, model.typos, model.holdZones, model.keyTimeline);
+    let rough = extractRoughPhrase(model.passageText, model.typos, model.holdZones, model.keyTimeline);
+    if (!rough && (model.isLinePracticeAttempt1 || model.isDrillRetry) && model.passageText) {
+      const trimmedLine = model.passageText.trim();
+      rough = {
+        text: trimmedLine,
+        startChar: 0,
+        endChar: trimmedLine.length,
+        charLength: trimmedLine.length,
+        wordCount: trimmedLine.split(/\s+/).filter(Boolean).length,
+        reason: 'same_line_retry',
+        anchorSec: 0,
+        isCode: model.mode === 'code',
+      };
+    }
     app.activeRoughPhrase = rough;
 
     if (dom.drillKicker && dom.drillPhraseQuote && dom.drillPhraseBtn) {
-      if (rough && !model.isPreview) {
+      if (rough && model.isPreview) {
         const roughLabel = rough.isCode
           ? 'ROUGH CODE LINE'
           : `${rough.wordCount}-WORD ROUGH WINDOW`;
         dom.drillKicker.textContent = `FOCUSED COMPOSURE DRILL · ${roughLabel}`;
         dom.drillPhraseQuote.textContent = rough.text;
         dom.drillPhraseBtn.hidden = false;
+        dom.drillPhraseBtn.disabled = false;
+        dom.drillPhraseBtn.className = 'btn-primary-studio';
+        setBtnLabel(dom.drillPhraseBtn, dom.drillPhraseBtnLabel, 'Try this line now (Keyboard)');
         if (dom.replayNewSprintBtn) {
           dom.replayNewSprintBtn.className = 'btn-secondary-studio';
         }
-      } else if (rough && model.isPreview) {
+      } else if (rough && model.isLinePracticeAttempt1) {
+        dom.drillKicker.textContent = 'SAME-LINE BASELINE READY · ATTEMPT 1';
+        dom.drillPhraseQuote.textContent = rough.text;
+        dom.drillPhraseBtn.hidden = false;
+        dom.drillPhraseBtn.disabled = false;
+        dom.drillPhraseBtn.className = 'btn-primary-studio';
+        setBtnLabel(dom.drillPhraseBtn, dom.drillPhraseBtnLabel, 'Retry This Line (Attempt 2)');
+        if (dom.replayNewSprintBtn) {
+          dom.replayNewSprintBtn.className = 'btn-secondary-studio';
+        }
+      } else if (rough) {
         const roughLabel = rough.isCode
           ? 'ROUGH CODE LINE'
           : `${rough.wordCount}-WORD ROUGH WINDOW`;
         dom.drillKicker.textContent = `FOCUSED COMPOSURE DRILL · ${roughLabel}`;
         dom.drillPhraseQuote.textContent = rough.text;
         dom.drillPhraseBtn.hidden = false;
-        dom.drillPhraseBtn.disabled = true;
+        dom.drillPhraseBtn.disabled = false;
+        dom.drillPhraseBtn.className = 'btn-primary-studio';
+        setBtnLabel(
+          dom.drillPhraseBtn,
+          dom.drillPhraseBtnLabel,
+          model.isDrillRetry ? 'Retry This Line Again' : 'Drill Rough Phrase'
+        );
         if (dom.replayNewSprintBtn) {
           dom.replayNewSprintBtn.className = 'btn-secondary-studio';
         }
@@ -4212,32 +4832,67 @@
     if (dom.attemptDeltaPanel && dom.attemptDeltaGrid) {
       if (delta) {
         dom.attemptDeltaPanel.hidden = false;
+        if (dom.attemptDeltaKicker) {
+          dom.attemptDeltaKicker.textContent = delta.sameSpan
+            ? 'ATTEMPT 1 VS ATTEMPT 2 · SAME LINE'
+            : 'ATTEMPT 1 VS ATTEMPT 2 DELTA';
+        }
+        if (dom.attemptDeltaScopeNote) {
+          dom.attemptDeltaScopeNote.textContent =
+            delta.sameSpan && delta.spanRange
+              ? `Exact chars ${delta.spanRange.startChar}..${delta.spanRange.endChar} (${delta.spanRange.charLength} chars)`
+              : '';
+        }
+
         const speedSign = delta.speed.delta >= 0 ? '+' : '';
         const accSign = delta.accuracy.delta >= 0 ? '+' : '';
-        const pulseValHtml = delta.peakPulseDelta
-          ? `<div class="delta-values">${formatSignedBpm(delta.peakPulseDelta.from)} → <strong>${formatSignedBpm(delta.peakPulseDelta.to)}</strong></div>
-             <div class="delta-diff ${delta.peakPulseDelta.delta <= 0 ? 'is-good' : 'is-warn'}">${formatSignedBpm(delta.peakPulseDelta.delta)} bpm</div>`
-          : `<div class="delta-values">--</div><div class="delta-diff">Camera off</div>`;
-        const holdsValHtml = delta.breathHolds
+        const durCellHtml = delta.duration
+          ? `<div class="delta-cell">
+              <span class="delta-label">Line Time</span>
+              <div class="delta-values">${Number(delta.duration.from).toFixed(1)}s → <strong>${Number(delta.duration.to).toFixed(1)}s</strong></div>
+              <div class="delta-diff ${delta.duration.delta <= 0 ? 'is-good' : 'is-warn'}">${delta.duration.delta > 0 ? '+' : ''}${Number(delta.duration.delta).toFixed(1)}s</div>
+            </div>`
+          : '';
+        const typoDelta = delta.typos ? delta.typos.delta : 0;
+        const typoCellHtml = delta.typos
+          ? `<div class="delta-cell">
+              <span class="delta-label">Line Typos</span>
+              <div class="delta-values">${delta.typos.from} → <strong>${delta.typos.to}</strong></div>
+              <div class="delta-diff ${typoDelta <= 0 ? 'is-good' : 'is-warn'}">${typoDelta === 0 ? 'Unchanged' : `${typoDelta > 0 ? '+' : ''}${typoDelta}`}</div>
+            </div>`
+          : '';
+
+        const pulseCellHtml =
+          delta.peakPulseDelta && delta.peakPulseDelta.measured
+            ? `<div class="delta-cell">
+                <span class="delta-label">Peak Pulse Δ</span>
+                <div class="delta-values">${formatSignedBpm(delta.peakPulseDelta.from)} → <strong>${formatSignedBpm(delta.peakPulseDelta.to)}</strong></div>
+                <div class="delta-diff ${delta.peakPulseDelta.delta <= 0 ? 'is-good' : 'is-warn'}">${formatSignedBpm(delta.peakPulseDelta.delta)} bpm</div>
+              </div>`
+            : '';
+
+        const holdsMeasured = Boolean(delta.breathHolds && delta.breathHolds.measured);
+        const holdsValHtml = holdsMeasured
           ? `<div class="delta-values">${delta.breathHolds.from} → <strong>${delta.breathHolds.to}</strong></div>
-             <div class="delta-diff ${delta.breathHolds.to <= delta.breathHolds.from ? 'is-good' : 'is-warn'}">${delta.breathHolds.to === 0 && delta.breathHolds.from > 0 ? 'Cleared' : `${delta.breathHolds.delta >= 0 ? '+' : ''}${delta.breathHolds.delta}`}</div>`
-          : `<div class="delta-values">--</div><div class="delta-diff">Camera off</div>`;
+             <div class="delta-diff ${delta.breathHolds.to <= delta.breathHolds.from ? 'is-good' : 'is-warn'}">${
+               delta.breathHolds.status === 'cleared'
+                 ? 'Cleared'
+                 : `${delta.breathHolds.delta >= 0 ? '+' : ''}${delta.breathHolds.delta}`
+             }</div>`
+          : `<div class="delta-values is-neutral">Unmeasured</div>
+             <div class="delta-diff is-neutral">${escapeHtml(
+               (delta.breathHolds && delta.breathHolds.reason) || 'No valid breath signal'
+             )}</div>`;
 
         dom.attemptDeltaGrid.innerHTML = `
+          ${durCellHtml}
+          ${typoCellHtml}
           <div class="delta-cell">
-            <span class="delta-label">Speed</span>
-            <div class="delta-values">${delta.speed.from} → <strong>${delta.speed.to}</strong></div>
-            <div class="delta-diff ${delta.speed.delta >= 0 ? 'is-good' : 'is-warn'}">${speedSign}${delta.speed.delta} WPM</div>
+            <span class="delta-label">Speed &amp; Acc</span>
+            <div class="delta-values">${delta.speed.from} → <strong>${delta.speed.to}</strong> WPM</div>
+            <div class="delta-diff ${delta.speed.delta >= 0 && delta.accuracy.delta >= 0 ? 'is-good' : 'is-warn'}">${speedSign}${delta.speed.delta} WPM · ${accSign}${delta.accuracy.delta}% acc</div>
           </div>
-          <div class="delta-cell">
-            <span class="delta-label">Accuracy</span>
-            <div class="delta-values">${delta.accuracy.from}% → <strong>${delta.accuracy.to}%</strong></div>
-            <div class="delta-diff ${delta.accuracy.delta >= 0 ? 'is-good' : 'is-warn'}">${accSign}${delta.accuracy.delta}%</div>
-          </div>
-          <div class="delta-cell">
-            <span class="delta-label">Peak Pulse Δ</span>
-            ${pulseValHtml}
-          </div>
+          ${pulseCellHtml}
           <div class="delta-cell">
             <span class="delta-label">Breath Holds</span>
             ${holdsValHtml}
@@ -4251,7 +4906,7 @@
 
   function renderRamHistoryRail() {
     if (!dom.ramHistoryRail || !dom.ramHistoryChips || !dom.ramHistoryCount) return;
-    if (previewMode || app.ramHistory.length === 0) {
+    if ((previewMode && !app.localInteractiveSession) || app.ramHistory.length === 0) {
       dom.ramHistoryRail.hidden = true;
       return;
     }
@@ -4282,14 +4937,84 @@
   }
 
   function startRoughPhraseDrill() {
-    if (previewMode || !app.activeRoughPhrase) return;
+    if (!app.activeRoughPhrase) return;
     const currentModel = getActiveReplayModel();
-    app.drillBaselineAttempt = currentModel;
-    app.drillActive = true;
-    app.drillText = app.activeRoughPhrase.text;
-    app.drillIsCode = Boolean(app.activeRoughPhrase.isCode);
-    resetFreshSprint({ keepDrill: true });
-    showToast('Focused Composure Drill ready — take an unhurried breath and type');
+    const rough = app.activeRoughPhrase;
+
+    // Starting from Sample Preview: NEVER inherit sample numbers — start a clean keyboard Attempt 1!
+    if (currentModel.isPreview) {
+      app.localInteractiveSession = true;
+      app.previewElapsedSec = null;
+      app.cameraState = 'off';
+      app.cameraOn = false;
+      app.drillBaselineAttempt = null;
+      app.drillActive = true;
+      app.drillText = rough.text;
+      app.drillIsCode = Boolean(rough.isCode);
+      app.drillAttemptNumber = 1;
+      app.drillSpan = {
+        text: rough.text,
+        startChar: 0,
+        endChar: rough.text.length,
+        isCode: Boolean(rough.isCode),
+      };
+      resetFreshSprint({ keepDrill: true });
+      startAnimationLoopIfNeeded();
+      showToast('Clean keyboard Attempt 1 ready — zero sample metrics inherited');
+      return;
+    }
+
+    // If Attempt 1 was already a single-line practice or retry, compare directly against that exact line
+    if (currentModel.isLinePracticeAttempt1 || currentModel.isDrillRetry) {
+      const exactLine = currentModel.passageText || rough.text;
+      app.drillBaselineAttempt = currentModel;
+      app.drillActive = true;
+      app.drillText = exactLine;
+      app.drillIsCode = currentModel.mode === 'code';
+      app.drillAttemptNumber = 2;
+      app.drillSpan = {
+        text: exactLine,
+        startChar: 0,
+        endChar: exactLine.length,
+        isCode: currentModel.mode === 'code',
+      };
+      resetFreshSprint({ keepDrill: true });
+      showToast('Same-line Retry Attempt 2 ready — compare time & typos on this exact line');
+      return;
+    }
+
+    // Full-passage Attempt 1 -> verify exact [startChar, endChar) slice before allowing direct Attempt 2 delta
+    const sliced = sliceAttemptToSpan(currentModel, rough);
+    if (sliced.valid) {
+      app.drillBaselineAttempt = currentModel;
+      app.drillActive = true;
+      app.drillText = rough.text;
+      app.drillIsCode = Boolean(rough.isCode);
+      app.drillAttemptNumber = 2;
+      app.drillSpan = {
+        text: rough.text,
+        startChar: rough.startChar,
+        endChar: rough.endChar,
+        isCode: Boolean(rough.isCode),
+      };
+      resetFreshSprint({ keepDrill: true });
+      showToast('Same-line Retry Attempt 2 ready — comparing strictly against that exact line');
+    } else {
+      // Incomplete span in Attempt 1 -> run clean Attempt 1 -> Attempt 2 on this exact line
+      app.drillBaselineAttempt = null;
+      app.drillActive = true;
+      app.drillText = rough.text;
+      app.drillIsCode = Boolean(rough.isCode);
+      app.drillAttemptNumber = 1;
+      app.drillSpan = {
+        text: rough.text,
+        startChar: 0,
+        endChar: rough.text.length,
+        isCode: Boolean(rough.isCode),
+      };
+      resetFreshSprint({ keepDrill: true });
+      showToast('Attempt 1 span incomplete — typing this exact line fresh as Attempt 1');
+    }
   }
 
   /* ========================================================================
@@ -4968,11 +5693,18 @@
   }
 
   let lastFrameMs = performance.now();
+  function startAnimationLoopIfNeeded() {
+    if (app.rafRunning || params.get('static') === '1') return;
+    app.rafRunning = true;
+    lastFrameMs = performance.now();
+    requestAnimationFrame(animate);
+  }
+
   function animate(now) {
     const dt = Math.min(0.05, (now - lastFrameMs) / 1000);
     lastFrameMs = now;
 
-    if (!isStaticCapture) {
+    if (!isStaticCapture || app.localInteractiveSession) {
       if (app.state === 'replay') {
         if (app.replayPlaying) {
           const model = getActiveReplayModel();
@@ -5014,6 +5746,8 @@
       }
 
       requestAnimationFrame(animate);
+    } else {
+      app.rafRunning = false;
     }
   }
 
@@ -5077,22 +5811,67 @@
       clearInterval(app.heartbeatTimer);
       app.heartbeatTimer = null;
     }
-    if (app.ownerToken && mustStop && navigator.sendBeacon) {
+    if (app.ownerToken && navigator.sendBeacon) {
       const payload = new Blob([JSON.stringify({ ownerToken: app.ownerToken })], {
         type: 'application/json',
       });
-      navigator.sendBeacon('/api/camera/stop', payload);
+      if (mustStop) {
+        navigator.sendBeacon('/api/camera/stop', payload);
+      }
+      navigator.sendBeacon('/api/session/release', payload);
     }
   });
 
-  dom.typingRunway.addEventListener('click', () => {
-    dom.typingRunway.focus();
+  function focusTypingTarget(preferBridge = false) {
+    const isNarrow = typeof window.innerWidth === 'number' && window.innerWidth <= 680;
+    const isCoarse =
+      typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+    if ((preferBridge || isNarrow || isCoarse) && dom.mobileInputBridge && typeof dom.mobileInputBridge.focus === 'function') {
+      dom.mobileInputBridge.focus({ preventScroll: true });
+      return;
+    }
+    if (dom.typingRunway && typeof dom.typingRunway.focus === 'function') {
+      dom.typingRunway.focus();
+    }
+  }
+
+  dom.typingRunway.addEventListener('click', (e) => {
+    focusTypingTarget(Boolean(e && e.pointerType === 'touch'));
   });
+  dom.typingRunway.addEventListener('beforeinput', (e) => {
+    if (dom.mobileInputBridge && e && e.target === dom.mobileInputBridge) return;
+    handleMobileBeforeInput(e);
+  });
+
+  if (dom.mobileInputBridge) {
+    dom.mobileInputBridge.addEventListener('beforeinput', (e) => {
+      if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+      handleMobileBeforeInput(e);
+    });
+    dom.mobileInputBridge.addEventListener('input', handleMobileInput);
+    dom.mobileInputBridge.addEventListener('focus', () => {
+      if (dom.typingRunway && dom.typingRunway.classList) {
+        dom.typingRunway.classList.add('is-bridge-focused');
+      }
+    });
+    dom.mobileInputBridge.addEventListener('blur', () => {
+      if (dom.typingRunway && dom.typingRunway.classList) {
+        dom.typingRunway.classList.remove('is-bridge-focused');
+      }
+    });
+  }
+
+  if (dom.mobileControlsToggle) {
+    dom.mobileControlsToggle.addEventListener('click', () => {
+      setMobileControlsOpen(!app.mobileControlsOpen);
+    });
+  }
 
   if (dom.modeButtons && typeof dom.modeButtons.forEach === 'function') {
     dom.modeButtons.forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextMode = btn.dataset.passageMode;
+        if (app.mobileControlsOpen) setMobileControlsOpen(false);
         if (nextMode === 'custom') {
           openCustomPasteModal();
           return;
@@ -5109,6 +5888,7 @@
     dom.sprintModeButtons.forEach((btn) => {
       btn.addEventListener('click', () => {
         app.sprintMode = btn.dataset.sprintMode || 'passage';
+        if (app.mobileControlsOpen) setMobileControlsOpen(false);
         syncModeTabUI();
         resetFreshSprint();
         const label =
@@ -5221,6 +6001,11 @@
   if (dom.applyCustomBtn) dom.applyCustomBtn.addEventListener('click', applyCustomPaste);
   if (dom.closeCustomBtn) dom.closeCustomBtn.addEventListener('click', () => dom.customPasteDialog.close());
   if (dom.cancelCustomBtn) dom.cancelCustomBtn.addEventListener('click', () => dom.customPasteDialog.close());
+  if (dom.customPasteDialog) {
+    dom.customPasteDialog.addEventListener('cancel', () => {
+      stopCameraOnEscapeFirst();
+    });
+  }
 
   // Feature-detected light-dismiss fallback for browsers without native dialog[closedby]
   if (
@@ -5253,11 +6038,7 @@
   }
 
   dom.consentDialog.addEventListener('cancel', () => {
-    const mustStop = shouldSendCameraStop();
-    invalidatePendingStartAttempt();
-    if (!previewMode && mustStop) {
-      requestCameraStop();
-    }
+    stopCameraOnEscapeFirst();
   });
 
   dom.consentCheck.addEventListener('change', () => {
@@ -5322,6 +6103,13 @@
   dom.keyboardExhaleBtn.addEventListener('click', triggerKeyboardExhaleFallback);
   dom.restartSprintBtn.addEventListener('click', () => resetFreshSprint());
   dom.replayNewSprintBtn.addEventListener('click', () => {
+    if (previewMode === 'replay') {
+      app.localInteractiveSession = true;
+      app.previewElapsedSec = null;
+      app.cameraState = 'off';
+      app.cameraOn = false;
+      startAnimationLoopIfNeeded();
+    }
     const lib = getLibrary();
     if (app.passageMode === 'code') app.codeIndex = (app.codeIndex + 1) % lib.code.length;
     else if (app.passageMode === 'prose') app.proseIndex = (app.proseIndex + 1) % lib.prose.length;
@@ -5414,15 +6202,19 @@
       showView('calibrating');
     } else if (previewMode === 'tension') {
       const fx = PREVIEW_FIXTURES.tension;
+      const requestedMode = (params.get('mode') || '').trim().toLowerCase();
+      const targetMode = requestedMode === 'prose' || requestedMode === 'code' ? requestedMode : fx.mode || 'code';
       app.cameraState = 'active';
       app.cameraOn = true;
       app.pipVisible = true;
       app.fps = fx.fps;
-      app.passageMode = fx.mode || 'code';
+      app.passageMode = targetMode;
       syncModeTabUI();
       loadActivePassage();
-      app.cursor = Math.min(app.activePassageText.length - 1, fx.codeCursor);
-      app.wrongSet = new Set(fx.codeWrongIndices);
+      const targetCursor = targetMode === 'prose' ? fx.proseCursor : fx.codeCursor;
+      const targetWrongs = targetMode === 'prose' ? fx.proseWrongIndices : fx.codeWrongIndices;
+      app.cursor = Math.min(app.activePassageText.length - 1, targetCursor);
+      app.wrongSet = new Set(targetWrongs);
       app.previewElapsedSec = fx.elapsedSec;
       app.wpm = fx.wpm;
       app.acc = fx.acc;
@@ -5478,7 +6270,7 @@
     syncSegmentedThumbs();
 
     if (!isStaticCapture) {
-      requestAnimationFrame(animate);
+      startAnimationLoopIfNeeded();
     }
   }
 

@@ -484,6 +484,44 @@ body[data-state="replay"] .sprint-mode-tabs {
   min-width: 0;
 }
 
+.mobile-controls-toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 44px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  background: var(--tonal-bg);
+  box-shadow: var(--tonal-shadow);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  transition: background-color 160ms var(--ease-out), transform 140ms var(--ease-out);
+}
+
+.mobile-controls-toggle:hover {
+  background: var(--tonal-hover);
+}
+
+.mobile-controls-toggle:active {
+  transform: scale(0.98);
+}
+
+.mobile-controls-chevron {
+  flex-shrink: 0;
+  transition: transform 180ms var(--ease-out);
+}
+
+.mobile-controls-toggle[aria-expanded="true"] .mobile-controls-chevron {
+  transform: rotate(180deg);
+}
+
+body[data-state="replay"] .mobile-controls-toggle {
+  display: none !important;
+}
+
 .theme-icon {
   flex-shrink: 0;
   opacity: 0.85;
@@ -1335,9 +1373,31 @@ body[data-state="tension"] .progress-fill {
   border-radius: var(--radius-md);
 }
 
-.typing-runway:focus-visible {
+.typing-runway:focus-visible,
+.typing-runway.is-bridge-focused {
   box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--primary) 42%, transparent);
   outline: none;
+}
+
+/* Visually hidden soft-keyboard input bridge (16px prevents iOS zoom on focus) */
+.mobile-input-bridge {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  opacity: 0;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  font-size: 16px;
+  line-height: 1;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
 }
 
 .runway-text {
@@ -1730,8 +1790,8 @@ body[data-camera="error"] .subcue-message {
 .replay-hero-card {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 22px 28px 18px;
+  gap: 12px;
+  padding: 18px 26px 14px;
   border-radius: var(--radius-xl);
   background: var(--surface);
   border: 1px solid var(--card-border);
@@ -1739,7 +1799,7 @@ body[data-camera="error"] .subcue-message {
 }
 
 .replay-summary-card {
-  padding: 20px 28px;
+  padding: 16px 26px;
   border-radius: var(--radius-lg);
   background: var(--surface);
   border: 1px solid var(--card-border);
@@ -1813,6 +1873,13 @@ body[data-camera="error"] .subcue-message {
 
 .replay-hero-stats .is-calm {
   color: var(--forest);
+  font-weight: 600;
+}
+
+.replay-hero-stats .is-neutral,
+.delta-values.is-neutral,
+.delta-diff.is-neutral {
+  color: var(--ash);
   font-weight: 600;
 }
 
@@ -2010,7 +2077,7 @@ body[data-camera="error"] .subcue-message {
 .replay-canvas-wrap {
   position: relative;
   width: 100%;
-  height: 236px;
+  height: 214px;
   cursor: ew-resize;
   user-select: none;
   touch-action: pan-y;
@@ -2283,9 +2350,23 @@ body[data-camera="error"] .subcue-message {
   display: none;
 }
 
+.delta-head-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.delta-span-note {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ash);
+}
+
 .delta-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
   gap: 10px;
 }
 
@@ -2593,10 +2674,10 @@ dialog.studio-dialog[open]::backdrop {
 }
 
 .dialog-sheet {
-  padding: 28px 32px 26px;
+  padding: 22px 26px 20px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 13px;
 }
 
 .dialog-drag-handle {
@@ -2626,7 +2707,7 @@ dialog.studio-dialog[open]::backdrop {
 .dialog-title {
   margin: 0;
   font-family: var(--font-serif);
-  font-size: 24px;
+  font-size: 22px;
   font-weight: 500;
   letter-spacing: -0.02em;
   color: var(--ink);
@@ -2656,8 +2737,8 @@ dialog.studio-dialog[open]::backdrop {
 
 .dialog-lead {
   margin: 0;
-  font-size: 14px;
-  line-height: 1.58;
+  font-size: 13.5px;
+  line-height: 1.48;
   color: var(--stone);
 }
 
@@ -2665,26 +2746,29 @@ dialog.studio-dialog[open]::backdrop {
   list-style: none;
   margin: 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
 }
 
 .consent-list li {
   display: grid;
-  grid-template-columns: 38px 1fr;
-  gap: 14px;
-  align-items: start;
-  font-size: 13px;
-  line-height: 1.5;
+  grid-template-columns: 32px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  padding: 9px 11px;
+  border-radius: 14px;
+  background: var(--surface-subtle);
+  font-size: 12px;
+  line-height: 1.35;
   color: var(--stone);
 }
 
 .consent-icon-disc {
-  width: 38px;
-  height: 38px;
-  border-radius: 12px;
-  background: var(--surface-subtle);
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  background: var(--surface);
   color: var(--ink);
   display: inline-flex;
   align-items: center;
@@ -2695,21 +2779,22 @@ dialog.studio-dialog[open]::backdrop {
 .consent-list li strong {
   display: block;
   color: var(--ink);
+  font-size: 12.5px;
   font-weight: 700;
-  margin-bottom: 2px;
+  margin-bottom: 1px;
 }
 
 .consent-checkbox {
   display: flex;
   align-items: flex-start;
-  gap: 12px;
-  min-height: 52px;
-  padding: 14px 16px;
-  border-radius: 18px;
+  gap: 11px;
+  min-height: 46px;
+  padding: 11px 14px;
+  border-radius: 16px;
   background: var(--surface-subtle);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
-  line-height: 1.48;
+  line-height: 1.42;
   color: var(--ink);
   cursor: pointer;
 }
@@ -2926,46 +3011,69 @@ dialog.studio-dialog[open]::backdrop {
 @media (max-width: 680px) {
   .top-bar {
     grid-template-columns: minmax(0, 1fr) auto;
-    padding: 12px 14px 10px;
-    gap: 10px 10px;
+    min-height: 56px;
+    padding: 8px 12px 6px;
+    gap: 6px 8px;
   }
 
   .top-left {
     gap: 6px;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
+    min-width: 0;
   }
 
   .brand {
-    gap: 7px;
+    gap: 6px;
+    min-height: 44px;
   }
 
   .brand-mark-badge {
-    width: 32px;
-    height: 32px;
-    border-radius: 10px;
+    width: 28px;
+    height: 28px;
+    border-radius: 9px;
   }
 
   .brand-name {
-    font-size: 16px;
+    font-size: 14.5px;
   }
 
   .preview-badge {
+    display: none;
+  }
+
+  body[data-mobile-controls="open"] .preview-badge:not([hidden]),
+  body[data-state="replay"] .preview-badge:not([hidden]) {
+    display: inline-flex;
     font-size: 10px;
-    padding: 3px 9px;
+    padding: 3px 8px;
   }
 
   .top-right {
     gap: 6px;
-    align-self: start;
+    align-items: center;
+    flex-wrap: nowrap;
   }
 
-  /* Compact single-pill Theme switcher on mobile (>=44px target, zero overflow) */
+  .mobile-controls-toggle {
+    display: inline-flex;
+    padding: 0 9px;
+    font-size: 11.5px;
+    gap: 4px;
+  }
+
+  /* Collapse mode, pacing, theme, and mirror controls into the header toggle on 390px mobile */
   .theme-switch {
+    display: none;
     padding: 0;
     background: transparent;
     border: none;
     box-shadow: none;
+  }
+
+  body[data-mobile-controls="open"] .theme-switch,
+  body[data-state="replay"] .theme-switch {
+    display: inline-flex;
   }
 
   .theme-switch .seg-thumb,
@@ -2991,107 +3099,142 @@ dialog.studio-dialog[open]::backdrop {
   .cta-camera-btn,
   .top-new-sprint-btn {
     min-height: 44px;
-    padding: 0 12px;
-    font-size: 12px;
-    gap: 5px;
+    padding: 0 10px;
+    font-size: 11.5px;
+    gap: 4px;
   }
 
   .top-nav {
+    display: none;
     justify-content: center;
     flex-wrap: wrap;
     overflow: visible;
     max-width: 100%;
     gap: 8px;
+    padding-top: 4px;
+  }
+
+  body[data-mobile-controls="open"] .top-nav {
+    display: inline-flex;
   }
 
   .mode-tab {
-    padding: 0 15px;
+    padding: 0 14px;
     font-size: 13px;
   }
 
   .sprint-tab {
-    padding: 0 12px;
+    padding: 0 11px;
     font-size: 12px;
   }
 
   .mirror-pip {
+    display: none;
     position: static;
     flex-direction: row;
     justify-content: center;
-    padding: 2px 14px 0;
+    padding: 2px 12px 0;
     gap: 10px;
   }
 
+  body[data-mobile-controls="open"] .mirror-pip:not([hidden]) {
+    display: flex;
+  }
+
   .mirror-pip-frame {
-    width: 44px;
-    height: 44px;
+    width: 40px;
+    height: 40px;
   }
 
   .mirror-restore-btn {
     position: static;
     align-self: flex-end;
-    margin: 4px 16px 0 auto;
+    margin: 4px 14px 0 auto;
   }
 
+  /* Keep the first typing/code line solidly in the upper half on 390x844 mobile */
   .studio-stage {
-    padding: 12px 14px 16px;
+    justify-content: flex-start;
+    padding: 6px 12px 14px;
+  }
+
+  .typing-stage {
+    justify-content: flex-start;
+  }
+
+  .sprint-focus-column {
+    gap: 12px;
   }
 
   .studio-card {
-    padding: 20px 18px 18px;
-    border-radius: 24px;
+    padding: 14px 14px 14px;
+    border-radius: 22px;
   }
 
   .horizon-card {
-    padding: 16px 18px 14px;
-    border-radius: 22px;
+    padding: 14px 14px 12px;
+    border-radius: 20px;
   }
 
   .replay-hero-card,
   .replay-summary-card {
-    padding: 20px 18px;
-    border-radius: 24px;
+    padding: 18px 16px;
+    border-radius: 22px;
   }
 
   .telemetry-whisper {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 8px;
-    font-size: 12px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    margin-bottom: 10px;
+    min-height: 24px;
+    font-size: 11.5px;
   }
 
   .whisper-metrics {
-    gap: 6px 8px;
+    gap: 5px;
   }
 
   .whisper-metrics .whisper-sep {
-    display: none;
+    display: inline;
   }
 
   .whisper-metrics .whisper-item,
   .whisper-metrics .whisper-extra {
-    padding: 3px 9px;
-    border-radius: var(--radius-pill);
-    background: var(--surface-subtle);
+    padding: 0;
+    background: transparent;
     white-space: nowrap;
   }
 
+  .whisper-cue {
+    padding: 3px 9px;
+    font-size: 11px;
+  }
+
+  .progress-rail {
+    margin-bottom: 10px;
+  }
+
   .typing-runway {
-    padding: 12px 10px 14px;
-    margin: 0 -10px;
+    padding: 8px 8px 10px;
+    margin: 0 -8px;
   }
 
   .runway-text,
   body[data-mode="code"] .runway-text {
-    font-size: 15.5px;
-    line-height: 1.72;
+    font-size: 15px;
+    line-height: 1.66;
     overflow-wrap: anywhere;
   }
 
   .runway-subcue {
     flex-direction: column;
     align-items: flex-start;
-    gap: 10px;
+    gap: 8px;
+    margin-top: 12px;
+    padding-top: 12px;
   }
 
   .subcue-right {
@@ -3102,6 +3245,12 @@ dialog.studio-dialog[open]::backdrop {
 
   .subcue-detail-row {
     flex-wrap: wrap;
+    margin-top: 8px;
+  }
+
+  .consent-list {
+    grid-template-columns: 1fr;
+    gap: 8px;
   }
 
   .horizon-header {
@@ -3137,7 +3286,7 @@ dialog.studio-dialog[open]::backdrop {
     flex-direction: column;
     align-items: flex-start;
     gap: 10px;
-    padding: 12px 14px 18px;
+    padding: 10px 12px 16px;
   }
 
   .footer-controls {
@@ -3186,7 +3335,8 @@ dialog.studio-dialog[open]::backdrop {
   }
 
   .dialog-sheet {
-    padding: 20px 20px 24px;
+    padding: 18px 18px 20px;
+    gap: 12px;
   }
 
   .dialog-actions {

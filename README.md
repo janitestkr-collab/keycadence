@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | **Live SmartSpectra Webcam Run** | **`83.6 bpm`** final adaptive baseline (`+2.1 bpm` peak relative delta), **`24.32 fps`** (`1,126` frames full session), **`4` typos**, **`enableTelemetry: false`** | Recorded seated webcam run (Dec 20, 2026) |
 | **Daily-Use Studio Scope** | **20** curated passages (`10` Prose + `10` TypeScript/Python/Rust/SQL) + **Custom Paste** (RAM only) + **Paper / Obsidian** themes + **390px** mobile (`0px` overflow) | `public/passages.js`, `public/app.js` |
-| **Offline Verification Suite** | **`62 / 62`** automated tests passing (`0` failures, `0` skips, `0` API credits) | `npm test` (`Node.js v24.18.0`) |
+| **Offline Verification Suite** | **`67 / 67`** automated tests passing (`0` failures, `0` skips, `0` API credits) | `npm test` (`Node.js v24.18.0`) |
 
 ---
 
@@ -118,7 +118,7 @@ When I first ran KeyCadence against a live webcam at the SDK's `1280×720` defau
 npm test
 ```
 
-Runs **62 automated offline tests** (`test/composure-engine.test.js`, `test/lifecycle-and-privacy.test.js`, `test/replay-live-wiring.test.js`, `test/server-sse.test.js`, `test/studio-polish-regressions.test.js`) covering honest calibration gating, breath-hold & smooth exhale detection, `ValidationCode` handling, camera lifecycle & `Esc` teardown, single-owner SSE isolation, curated passage cycling, dual-theme ARIA state, Replay Cinema & Attempt 1→2 delta logic, preview coherence, and zero internal/CDN leaks.
+Runs **67 automated offline tests** (`test/composure-engine.test.js`, `test/lifecycle-and-privacy.test.js`, `test/replay-live-wiring.test.js`, `test/server-sse.test.js`, `test/studio-polish-regressions.test.js`) covering honest calibration and unmeasured breath-coverage gating, breath-hold & smooth exhale detection, `ValidationCode` handling, camera lifecycle & `Esc` teardown across open modals, single-owner SSE isolation, curated passage cycling, dual-theme ARIA state, Replay & same-span Attempt 1→2 comparison, keyboard-only sample preview instant try, mobile soft-keyboard input bridging, and zero internal/CDN leaks.
 
 ---
 
