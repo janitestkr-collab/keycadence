@@ -8,6 +8,7 @@ const vm = require('node:vm');
 
 const passages = require('../public/passages.js');
 const { ComposureEngine } = require('../src/composure-engine');
+const { createAppServer } = require('../src/server');
 const {
   buildReplayModel,
   buildPreviewReplayModel,
@@ -17,6 +18,15 @@ const {
   computeAttemptDelta,
   hasValidBreathMeasurement,
   SYNTAX_CATEGORY_KEYS,
+  PATTERN_LANGUAGES,
+  PATTERN_DEPTHS,
+  MULTI_LANG_DRILL_BANK,
+  CUSTOM_CODE_EXAMPLES,
+  normalizeCodeLine,
+  parsePastedCodeOrDiff,
+  buildSelectedCustomCodeText,
+  createEmptyProgression,
+  getDrillSlotKey,
   classifySyntaxChar,
   createEmptyPatternProfile,
   analyzeRunSyntaxStats,
@@ -91,6 +101,7 @@ function createStudioVm({ search = '', fetchImpl = null, perfNowFn = null } = {}
         return Boolean(
           child &&
             ((child.id === 'drillPhraseBtnLabel' && id === 'drillPhraseBtn') ||
+              (child.id === 'jumpOverlapBtnLabel' && id === 'jumpOverlapBtn') ||
               (child.id === 'confirmCameraLabel' && id === 'confirmCameraBtn') ||
               (child.id === 'startPatternDrillLabel' && id === 'startPatternDrillBtn') ||
               (child.id === 'replayStartPatternDrillLabel' && id === 'replayStartPatternDrillBtn'))
@@ -1765,19 +1776,18 @@ test('Same-session Pattern JSON import replaces active sessionBaselineProfile cl
   await vmEnv.flushMicrotasks();
   await vmEnv.flushMicrotasks();
 
-  // MUST stay 1/2 (NEVER 2/4), recommendation MUST stay withheld, and inline replacement status MUST appear
+  // MUST stay 1/2 (NEVER 2/4), recommendation MUST stay withheld, and locked shortfall notice MUST appear (zero "ready for 3 targeted drill lines")
   assert.equal(vmEnv.getEl('startPatternDrillBtn').disabled, true, 'Re-importing own 1/2 export must NOT unlock at 2/4');
   assert.ok(vmEnv.getEl('dialogCategoryGrid').innerHTML.includes('<strong>1</strong> / 2 typos'));
   assert.equal(vmEnv.getEl('dialogCategoryGrid').innerHTML.includes('<strong>2</strong> / 4 typos'), false);
   assert.equal(vmEnv.getEl('patternImportStatus').hidden, false);
-  assert.equal(
-    vmEnv.getEl('patternImportStatus').textContent,
-    'Replaced current baseline with imported pattern counts'
-  );
-  assert.equal(
-    vmEnv.getEl('replayPatternImportStatus').textContent,
-    'Replaced current baseline with imported pattern counts'
-  );
+  const patStatus = vmEnv.getEl('patternImportStatus').textContent;
+  const repStatus = vmEnv.getEl('replayPatternImportStatus').textContent;
+  const toastStatus = vmEnv.getEl('studioToast').textContent;
+  assert.ok(patStatus.startsWith('Replaced current baseline · Need +1 more opportunity'), `Expected locked shortfall notice, got: ${patStatus}`);
+  assert.equal(repStatus, patStatus);
+  assert.equal(toastStatus.toLowerCase().includes('ready for 3 targeted drill lines'), false, `1/2 import toast must NEVER say ready for drills: ${toastStatus}`);
+  assert.equal(patStatus.toLowerCase().includes('ready for 3 targeted drill lines'), false);
 });
 
 test('Synthetic offline Sample Preview internal clock parity matches displayed timestamps and pulse peak within 0.05s / 0.1 bpm', () => {
@@ -1833,14 +1843,486 @@ test('Synthetic offline Sample Preview internal clock parity matches displayed t
   assert.ok(model.sublineText.includes('+3.8 bpm'));
   assert.ok(model.sublineText.includes('29.4s'));
 
-  // 5. Verify ?preview=replay VM renders the exact same aligned numbers
+  // 5. Verify ?preview=replay VM renders the exact same aligned numbers AND zero "zero stare gaps over 8s" overclaim
+  assert.equal(model.insights.blinkText.toLowerCase().includes('zero stare gaps'), false, 'Synthetic preview must not claim zero stare gaps over 8s (19.6->29.4 is 9.8s)');
+  assert.ok(model.insights.blinkText.includes('11 blinks recorded'));
   const vmEnv = createStudioVm({ search: '?preview=replay' });
   assert.ok(vmEnv.getEl('replayHeadline').innerHTML.includes('4.2s before'));
   assert.ok(vmEnv.getEl('insightTiming').innerHTML.includes('+3.8 bpm at 26.2s'));
   assert.ok(vmEnv.getEl('insightExhale').innerHTML.includes('29.4s'));
+  assert.ok(vmEnv.getEl('insightBlink').innerHTML.includes('11 blinks recorded'));
+  assert.equal(vmEnv.getEl('insightBlink').innerHTML.toLowerCase().includes('zero stare gaps'), false);
   assert.ok(vmEnv.getEl('replayHeroStats').innerHTML.includes('+3.8 bpm'));
   assert.ok(vmEnv.getEl('replayHeroStats').innerHTML.includes('6.2s'));
   assert.ok(vmEnv.getEl('replayHeroStats').innerHTML.includes('Exhale 29.4s'));
+});
+
+test('v1.4 P1-A: Multi-char insertReplacementText on Separate Check Line withholds check & liveWpm mid-line, blocks Improved, offers retry, while single-keystroke control passes 4/8 -> 1/8', async () => {
+  // 1. Mid-line liveWpm suppression on 70-char Custom line after 4x15-char multi-char bursts
+  let nowMid = 100000;
+  const midVm = createStudioVm({ perfNowFn: () => nowMid });
+  await midVm.flushMicrotasks();
+  const long70 = 'const stable = batch.filter((f) => f.ok && f.deltaMs <= 42 && f.id > 0);';
+  assert.ok(long70.length >= 70);
+  midVm.getEl('customFmtCode').click();
+  midVm.getEl('customTextInput').value = long70;
+  midVm.getEl('customTextInput').dispatchEvent('input');
+  midVm.getEl('applyCustomBtn').click();
+
+  const midBridge = midVm.getEl('mobileInputBridge');
+  for (let offset = 0; offset < 60; offset += 15) {
+    midBridge.dispatchEvent('beforeinput', {
+      inputType: 'insertReplacementText',
+      data: long70.slice(offset, offset + 15),
+      preventDefault() {},
+    });
+  }
+  assert.equal(midVm.getEl('replayStage').hidden, true, 'Still mid-line at 60/72 chars');
+  assert.equal(midVm.getEl('liveWpm').textContent, 'Withheld', 'liveWpm MUST suppress 180 WPM mid-line immediately on multi-char burst');
+  assert.equal(midVm.getEl('liveWpmUnit').hidden, true, 'WPM unit hides when live speed is Withheld');
+
+  // 2. Separate Check Line with multi-char burst -> comparable=false, Improved suppressed, Run Check Line Again offered, then single-keystroke retry passes 4/8 -> 1/8 without mutating baseline 4/8
+  let nowMs = 110000;
+  const vmEnv = createStudioVm({ perfNowFn: () => nowMs });
+  await vmEnv.flushMicrotasks();
+
+  const pattern4of8 = JSON.stringify({
+    schemaVersion: 1,
+    categories: {
+      parentheses: { opportunities: 8, typos: 4 },
+      braces: { opportunities: 0, typos: 0 },
+      brackets: { opportunities: 0, typos: 0 },
+      arrows_ops: { opportunities: 0, typos: 0 },
+      colons_semicolons: { opportunities: 0, typos: 0 },
+      quotes: { opportunities: 0, typos: 0 },
+    },
+  });
+  const fileInput = vmEnv.getEl('patternFileInput');
+  fileInput.files = [{ text: async () => pattern4of8 }];
+  fileInput.dispatchEvent('change');
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  vmEnv.getEl('startPatternDrillBtn').click();
+  const pack = generateSyntaxDrillPack('parentheses', { language: 'typescript', depth: 'standard', checkIndex: 0 });
+
+  // Complete 3 drill lines with normal single keystrokes
+  for (let step = 0; step < 3; step++) {
+    const line = pack.drillLines[step];
+    for (let i = 0; i < line.length; i++) {
+      nowMs += 110;
+      vmEnv.win.dispatchEvent('keydown', { key: line[i], preventDefault() {} });
+    }
+    await vmEnv.flushMicrotasks();
+    await vmEnv.flushMicrotasks();
+    vmEnv.getEl('replayStartPatternDrillBtn').click();
+  }
+
+  // Step 4 (Separate Check Line): fill via 12-char insertReplacementText bursts at SAME timestamp!
+  const checkLine = pack.verificationLine;
+  const bridge = vmEnv.getEl('mobileInputBridge');
+  for (let offset = 0; offset < checkLine.length; offset += 12) {
+    bridge.dispatchEvent('beforeinput', {
+      inputType: 'insertReplacementText',
+      data: checkLine.slice(offset, offset + 12),
+      preventDefault() {},
+    });
+  }
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  const withheldHtml = vmEnv.getEl('weaknessVerdictBox').innerHTML;
+  assert.equal(withheldHtml.includes('Improved'), false, `Multi-char check line MUST NEVER show Improved: ${withheldHtml}`);
+  assert.ok(withheldHtml.includes('Check withheld: multi-char input detected'), `Expected explicit multi-char withheld reason: ${withheldHtml}`);
+  assert.ok(withheldHtml.includes('Run Check Line Again'), 'Expected direct Run Check Line Again button in verdict box');
+  assert.equal(vmEnv.getEl('proofRetryCheckBtn').hidden, false, '3-column proof panel must expose Run Check Line Again button');
+  assert.equal(vmEnv.getEl('proofMultiSessionVal').textContent.includes('0 check runs'), true, 'Withheld check must NOT advance progression check runs');
+
+  // Click Run Check Line Again and complete with normal single keystrokes (1 typo on first paren -> 1/8 = 12.5% vs 4/8 = 50.0% -> -37.5 pts Improved!)
+  vmEnv.getEl('proofRetryCheckBtn').click();
+  let madeParenTypo = false;
+  for (let i = 0; i < checkLine.length; i++) {
+    nowMs += 120;
+    const ch = checkLine[i];
+    const isParen = ch === '(' || ch === ')';
+    const key = isParen && !madeParenTypo ? ((madeParenTypo = true), 'Z') : ch;
+    vmEnv.win.dispatchEvent('keydown', { key, preventDefault() {} });
+  }
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  const cleanVerdictHtml = vmEnv.getEl('weaknessVerdictBox').innerHTML;
+  assert.ok(cleanVerdictHtml.includes('Improved (-37.5 pts)'), `Single-keystroke control must pass 4/8 -> 1/8 (-37.5 pts), got: ${cleanVerdictHtml}`);
+  assert.ok(cleanVerdictHtml.includes('This check line:'), `Expected "This check line:" framing, got: ${cleanVerdictHtml}`);
+  assert.equal(vmEnv.getEl('proofRetryCheckBtn').hidden, true);
+
+  // Verify exported Pattern JSON preserves exact 4/8 baseline counts (zero mutation) while recording progression cursor
+  vmEnv.getEl('replayExportPatternBtn').click();
+  const dl = vmEnv.createdDownloads[vmEnv.createdDownloads.length - 1];
+  const exported = JSON.parse(vmEnv.blobStore.get(dl.href));
+  assert.deepEqual(exported.categories.parentheses, { opportunities: 8, typos: 4 });
+  assert.equal(exported.progression.checkRuns.parentheses.length, 1);
+  assert.deepEqual(exported.progression.checkRuns.parentheses[0], { typos: 1, opportunities: 8, errorRatePct: 12.5 });
+  assert.equal(exported.progression.nextCheckIndex['parentheses:typescript:standard'], 1);
+});
+
+test('v1.4 Breakthrough #1: git diff parser strips headers/- lines, selects 1-3 lines, auto-advances Tab/Space indent with 0 false typos across TS/Python/Rust/SQL, keeps Tab non-trapping, and Clear purges 100%', async () => {
+  // 1. Direct parser checks on real git diff with tabs
+  const parsedDiff = parsePastedCodeOrDiff(CUSTOM_CODE_EXAMPLES.typescript);
+  assert.equal(parsedDiff.isGitDiff, true);
+  assert.equal(parsedDiff.addedCount, 3);
+  assert.ok(parsedDiff.strippedHeaderCount >= 5);
+  assert.equal(parsedDiff.strippedDeletedCount, 1);
+  assert.deepEqual(parsedDiff.defaultSelectedIndices, [0, 1, 2]);
+  assert.equal(parsedDiff.lines[0].lineNumber, 40);
+  assert.equal(parsedDiff.lines[1].lineNumber, 41);
+  assert.equal(parsedDiff.lines[0].text.startsWith('+'), false, 'Leading + must be stripped');
+  assert.equal(parsedDiff.lines[1].text.includes('\t'), false, 'Literal tabs must be normalized to spaces');
+  assert.ok(parsedDiff.lines[1].origColMap.length === parsedDiff.lines[1].text.length, 'Column map must align 1:1');
+
+  const builtDiff = buildSelectedCustomCodeText(parsedDiff, [0, 1]);
+  assert.equal(builtDiff.lines.length, 2);
+  assert.equal(builtDiff.text.includes('diff --git'), false);
+  assert.equal(builtDiff.text.includes('f => f.valid'), false, 'Deleted - line must be stripped');
+
+  // 2. End-to-end zero indentation false typos across ALL 4 languages (TS git diff, Python, Rust, SQL) + WCAG Tab non-trapping + Clear purge
+  const examples = [
+    ['typescript', 'customExTsBtn'],
+    ['python', 'customExPyBtn'],
+    ['rust', 'customExRsBtn'],
+    ['sql', 'customExSqlBtn'],
+  ];
+
+  for (const [lang, btnId] of examples) {
+    let nowMs = 120000;
+    const vmEnv = createStudioVm({ perfNowFn: () => nowMs });
+    await vmEnv.flushMicrotasks();
+
+    vmEnv.getEl(btnId).click();
+    assert.equal(vmEnv.getEl('customLinePicker').hidden, false, `${lang}: line picker must be visible`);
+    vmEnv.getEl('applyCustomBtn').click();
+
+    // Verify native Tab never calls preventDefault (WCAG 2.1.2 No Keyboard Trap)
+    let tabPrevented = false;
+    vmEnv.win.dispatchEvent('keydown', { key: 'Tab', preventDefault() { tabPrevented = true; } });
+    assert.equal(tabPrevented, false, `${lang}: Tab must NEVER be trapped`);
+
+    // Determine exact loaded code lines (stripping leading indentation when typing, pressing Enter between lines!)
+    const parsed = parsePastedCodeOrDiff(CUSTOM_CODE_EXAMPLES[lang]);
+    const loaded = buildSelectedCustomCodeText(parsed, parsed.defaultSelectedIndices).text;
+    const lines = loaded.split('\n');
+    for (let li = 0; li < lines.length; li++) {
+      const trimmedLine = lines[li].trimStart();
+      for (let ci = 0; ci < trimmedLine.length; ci++) {
+        nowMs += 110;
+        vmEnv.win.dispatchEvent('keydown', { key: trimmedLine[ci], preventDefault() {} });
+      }
+      if (li < lines.length - 1) {
+        nowMs += 110;
+        vmEnv.win.dispatchEvent('keydown', { key: 'Enter', preventDefault() {} });
+      }
+    }
+    await vmEnv.flushMicrotasks();
+    await vmEnv.flushMicrotasks();
+
+    assert.equal(vmEnv.getEl('replayStage').hidden, false, `${lang}: sprint must complete cleanly`);
+    const statsHtml = vmEnv.getEl('replayHeroStats').innerHTML;
+    assert.ok(statsHtml.includes('0 typos'), `${lang}: multi-line indented code must have 0 false indentation typos, got: ${statsHtml}`);
+    assert.ok(statsHtml.includes('100.0% acc'), `${lang}: expected 100.0% accuracy, got: ${statsHtml}`);
+
+    // Clear Session Data -> 0 pasted source retained anywhere in DOM or RAM
+    await vmEnv.getEl('clearSessionBtn').click();
+    await vmEnv.flushMicrotasks();
+    assert.equal(vmEnv.getEl('customTextInput').value, '');
+    assert.equal(vmEnv.getEl('customLineList').innerHTML, '');
+    assert.equal(vmEnv.getEl('customLinePicker').hidden, true);
+    const probeToken = lines[0].trim().slice(0, 12);
+    assert.equal(vmEnv.getEl('drillPhraseQuote').textContent.includes(probeToken), false, `${lang}: Clear must wipe drillPhraseQuote`);
+    assert.equal(vmEnv.getEl('replayPhrasePreview').textContent.includes(probeToken), false, `${lang}: Clear must wipe replayPhrasePreview`);
+  }
+});
+
+test('v1.4 Breakthrough #2: Multi-language deep drill bank, 3 consecutive fresh sessions serve 3 distinct unseen check lines, v1 backwards-compatibility, manual category/lang/depth switch, and multi-session sparkline', async () => {
+  // 1. Validate entire 6 categories x 4 languages x 2 depths bank integrity (0 duplicates, ASCII, >=4 opps per check line)
+  for (const cat of SYNTAX_CATEGORY_KEYS) {
+    for (const lang of PATTERN_LANGUAGES) {
+      const allDrills = new Set();
+      const allChecks = new Set();
+      for (const depth of PATTERN_DEPTHS) {
+        const entry = MULTI_LANG_DRILL_BANK[cat][lang][depth];
+        assert.ok(entry.drill.length >= 6, `${cat}/${lang}/${depth}: expected >=6 drill lines`);
+        assert.ok(entry.unseen.length >= 4, `${cat}/${lang}/${depth}: expected >=4 unseen check lines`);
+        for (const line of [...entry.drill, ...entry.unseen]) {
+          assert.match(line, /^[\x20-\x7E]+$/, `${cat}/${lang}/${depth}: non-ASCII line: ${line}`);
+        }
+        for (const d of entry.drill) allDrills.add(d);
+        for (const u of entry.unseen) {
+          allChecks.add(u);
+          const opps = analyzeRunSyntaxStats(u).categories[cat].opportunities;
+          assert.ok(opps >= 4, `${cat}/${lang}/${depth} check line must have >=4 target opps (got ${opps}): ${u}`);
+        }
+      }
+      assert.ok(allDrills.size >= 12, `${cat}/${lang}: expected >=12 distinct drill lines across depths`);
+      assert.ok(allChecks.size >= 8, `${cat}/${lang}: expected >=8 distinct unseen check lines across depths`);
+    }
+  }
+
+  // 2. Strict progression validator rejects private fields while accepting v1 & v1+progression
+  const baseV1 = {
+    schemaVersion: 1,
+    categories: {
+      parentheses: { opportunities: 8, typos: 4 },
+      braces: { opportunities: 0, typos: 0 },
+      brackets: { opportunities: 0, typos: 0 },
+      arrows_ops: { opportunities: 0, typos: 0 },
+      colons_semicolons: { opportunities: 0, typos: 0 },
+      quotes: { opportunities: 0, typos: 0 },
+    },
+  };
+  assert.equal(validatePatternProfileJson(JSON.stringify(baseV1)).ok, true);
+  assert.equal(
+    validatePatternProfileJson(
+      JSON.stringify({ ...baseV1, progression: { checkRuns: { parentheses: [{ typos: 1, opportunities: 8, timestamp: 123 }] } } })
+    ).ok,
+    false,
+    'Progression must reject timestamps'
+  );
+  assert.equal(
+    validatePatternProfileJson(
+      JSON.stringify({ ...baseV1, progression: { nextCheckIndex: { 'bad:key': 1 } } })
+    ).ok,
+    false,
+    'Progression must reject unknown cursor keys'
+  );
+
+  // 3. 3 consecutive fresh VM sessions importing carried Pattern JSON serve 3 DISTINCT unseen check lines + render sparkline at >=2 runs
+  let carriedJson = JSON.stringify(baseV1);
+  const seenCheckLines = [];
+
+  for (let day = 0; day < 3; day++) {
+    let nowMs = 150000 + day * 10000;
+    const vmEnv = createStudioVm({ perfNowFn: () => nowMs });
+    await vmEnv.flushMicrotasks();
+
+    // Switch to Python + Deep in Day 1..3? Test default TS standard first so carry-over cursor advances 0 -> 1 -> 2!
+    const fileInput = vmEnv.getEl('patternFileInput');
+    fileInput.files = [{ text: async () => carriedJson }];
+    fileInput.dispatchEvent('change');
+    await vmEnv.flushMicrotasks();
+    await vmEnv.flushMicrotasks();
+
+    assert.ok(
+      vmEnv.getEl('dialogRecommendationReason').textContent.includes('Highest error rate'),
+      'Transparent recommendation reason must be displayed'
+    );
+
+    const expectedPack = generateSyntaxDrillPack('parentheses', {
+      language: 'typescript',
+      depth: 'standard',
+      checkIndex: day,
+    });
+    vmEnv.getEl('startPatternDrillBtn').click();
+
+    const steps = [...expectedPack.drillLines, expectedPack.verificationLine];
+    seenCheckLines.push(expectedPack.verificationLine);
+
+    for (let step = 0; step < 4; step++) {
+      const line = steps[step];
+      let parenHits = 0;
+      const targetTypos = step === 3 ? Math.max(0, 3 - day) : 0; // Day 1: 3/8, Day 2: 2/8, Day 3: 1/8
+      for (let i = 0; i < line.length; i++) {
+        nowMs += 110;
+        const ch = line[i];
+        const isParen = ch === '(' || ch === ')';
+        const key = isParen && parenHits++ < targetTypos ? 'Z' : ch;
+        vmEnv.win.dispatchEvent('keydown', { key, preventDefault() {} });
+      }
+      await vmEnv.flushMicrotasks();
+      await vmEnv.flushMicrotasks();
+      if (step < 3) vmEnv.getEl('replayStartPatternDrillBtn').click();
+    }
+
+    // Verify sparkline stays hidden on Day 1 (1 run) and renders cleanly on Day 2 & Day 3 (>=2 runs)
+    if (day === 0) {
+      assert.equal(vmEnv.getEl('replayTrendSparkline').hidden, true, 'Sparkline stays hidden until >=2 runs');
+    } else {
+      assert.equal(vmEnv.getEl('replayTrendSparkline').hidden, false, `Day ${day + 1}: sparkline must render at ${day + 1} check runs`);
+      assert.ok(vmEnv.getEl('replayTrendSparkline').innerHTML.includes('<svg'));
+    }
+
+    // Verify 3-column Proof Panel reflects exact check count & next cursor
+    assert.equal(vmEnv.getEl('proofPanel').hidden, false);
+    assert.ok(vmEnv.getEl('proofCheckLineVal').textContent.includes('This check line:'));
+    assert.ok(vmEnv.getEl('proofMultiSessionVal').textContent.includes(`${day + 1} check`));
+    assert.ok(vmEnv.getEl('proofMultiSessionVal').textContent.includes(`Next #${day + 2}`));
+
+    // Export updated Pattern JSON for next day's fresh session
+    vmEnv.getEl('replayExportPatternBtn').click();
+    const dl = vmEnv.createdDownloads[vmEnv.createdDownloads.length - 1];
+    carriedJson = vmEnv.blobStore.get(dl.href);
+    const parsedOut = JSON.parse(carriedJson);
+    assert.deepEqual(parsedOut.categories.parentheses, { opportunities: 8, typos: 4 }, 'Baseline counts never mutated');
+    assert.equal(parsedOut.progression.nextCheckIndex['parentheses:typescript:standard'], day + 1);
+  }
+
+  assert.equal(new Set(seenCheckLines).size, 3, `3 consecutive sessions MUST serve 3 distinct unseen check lines, got: ${JSON.stringify(seenCheckLines)}`);
+
+  // 4. Verify language (Python/Rust/SQL), nesting depth (Deep), and manual category picking inside Patterns dialog
+  const switchVm = createStudioVm();
+  await switchVm.flushMicrotasks();
+  switchVm.getEl('patLangRsBtn').click();
+  switchVm.getEl('patDepthDeepBtn').click();
+  assert.equal(switchVm.getEl('patLangRsBtn').getAttribute('aria-pressed'), 'true');
+  assert.equal(switchVm.getEl('patDepthDeepBtn').getAttribute('aria-pressed'), 'true');
+  // Click Braces category directly via delegated click
+  switchVm.getEl('dialogCategoryGrid').dispatchEvent('click', {
+    target: { getAttribute: (k) => (k === 'data-select-category' ? 'braces' : null), dataset: { selectCategory: 'braces' } },
+  });
+  assert.equal(switchVm.getEl('startPatternDrillBtn').disabled, false, 'Picking any category enables focused practice');
+  assert.ok(switchVm.getEl('dialogDrillPreview').innerHTML.includes('Rust (deep)'));
+  assert.equal(switchVm.getEl('resetPatternFocusBtn').hidden, false);
+});
+
+test('v1.4 Breakthrough #3: 3-column Proof Panel separates Same-Line Retry (1/4 -> 0/4) vs Unseen Check Line vs Multi-Session Return', async () => {
+  let nowMs = 190000;
+  const vmEnv = createStudioVm({ search: '?preview=replay', perfNowFn: () => nowMs });
+  const targetLine = 'const stable = batch.filter((f) => f.ok && f.deltaMs <= 42);';
+
+  // Same-Line Attempt 1 (typo at col 27 = first '(' of filter((f))
+  vmEnv.getEl('drillPhraseBtn').click();
+  for (let i = 0; i < targetLine.length; i++) {
+    nowMs += 130;
+    vmEnv.win.dispatchEvent('keydown', { key: i === 27 ? 'Z' : targetLine[i], preventDefault() {} });
+  }
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+  assert.equal(vmEnv.getEl('proofPanel').hidden, false);
+  assert.ok(vmEnv.getEl('proofSameLineVal').textContent.includes('1/4'), `Attempt 1 should show 1/4 parens, got: ${vmEnv.getEl('proofSameLineVal').textContent}`);
+
+  // Same-Line Attempt 2 (0/4 typos)
+  vmEnv.getEl('drillPhraseBtn').click();
+  for (let i = 0; i < targetLine.length; i++) {
+    nowMs += 105;
+    vmEnv.win.dispatchEvent('keydown', { key: targetLine[i], preventDefault() {} });
+  }
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+  assert.ok(vmEnv.getEl('proofSameLineVal').textContent.includes('1/4 → 0/4'), `Attempt 2 should show 1/4 -> 0/4, got: ${vmEnv.getEl('proofSameLineVal').textContent}`);
+  assert.equal(vmEnv.getEl('proofCheckLineVal').textContent, 'Pending check line');
+});
+
+test('v1.4 Breakthrough #4: Adaptive breath-hold threshold (4s/6s/8s) wired to ComposureEngine & /api/session/settings + Exhale auto-clear vs Manual clear + Jump-to-Overlap', async () => {
+  // 1. ComposureEngine threshold behavior: 4s triggers at 4.5s hold, 8s does NOT trigger at 6.5s hold and DOES at 8.5s
+  const t0 = 300000;
+  const eng4 = new ComposureEngine({ nowMs: t0 });
+  assert.equal(eng4.setBreathHoldThresholdSec(4).ok, true);
+  assert.equal(eng4.setBreathHoldThresholdSec(99).ok, false);
+  eng4.startCameraSession(t0);
+  eng4.ingestMetrics({ cardio: { pulseRate: [{ value: 66, confidence: 90, stable: true }] } }, t0 + 1000);
+  for (let s = 1; s <= 6; s += 0.5) {
+    eng4.ingestMetrics({ breathing: { upperTrace: [{ value: Math.sin(s * 1.4), stable: true, tSec: s }] } }, t0 + s * 1000);
+  }
+  for (let s = 7; s <= 11.5; s += 0.5) {
+    eng4.ingestMetrics({ breathing: { upperTrace: [{ value: 0.25, stable: true, tSec: s }] } }, t0 + s * 1000);
+  }
+  assert.equal(eng4.getSnapshot(t0 + 11500).state, 'tension', '4s sensitivity must trigger tension on 4.5s hold');
+  assert.equal(eng4.getSnapshot(t0 + 11500).breathHoldThresholdSec, 4);
+
+  const eng8 = new ComposureEngine({ nowMs: t0 });
+  assert.equal(eng8.setBreathHoldThresholdSec(8).ok, true);
+  eng8.startCameraSession(t0);
+  eng8.ingestMetrics({ cardio: { pulseRate: [{ value: 66, confidence: 90, stable: true }] } }, t0 + 1000);
+  for (let s = 1; s <= 6; s += 0.5) {
+    eng8.ingestMetrics({ breathing: { upperTrace: [{ value: Math.sin(s * 1.4), stable: true, tSec: s }] } }, t0 + s * 1000);
+  }
+  for (let s = 7; s <= 13.5; s += 0.5) {
+    eng8.ingestMetrics({ breathing: { upperTrace: [{ value: 0.25, stable: true, tSec: s }] } }, t0 + s * 1000);
+  }
+  assert.equal(eng8.getSnapshot(t0 + 13500).state, 'calm', '8s Deep Focus must NOT trigger on 6.5s hold');
+  for (let s = 14; s <= 15.5; s += 0.5) {
+    eng8.ingestMetrics({ breathing: { upperTrace: [{ value: 0.25, stable: true, tSec: s }] } }, t0 + s * 1000);
+  }
+  assert.equal(eng8.getSnapshot(t0 + 15500).state, 'tension', '8s Deep Focus must trigger at 8.5s hold');
+
+  // 2. Server /api/session/settings endpoint validation & state propagation
+  const appServer = createAppServer({ port: 0, offlineMode: true });
+  const { url } = await appServer.start();
+  try {
+    const claimRes = await fetch(`${url}/api/session/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visible: true }),
+    });
+    const { ownerToken } = await claimRes.json();
+    const headers = { 'Content-Type': 'application/json', 'X-KeyCadence-Owner': ownerToken };
+
+    const ok4 = await fetch(`${url}/api/session/settings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ breathHoldThresholdSec: 4 }),
+    });
+    assert.equal(ok4.status, 200);
+    const ok4Json = await ok4.json();
+    assert.equal(ok4Json.breathHoldThresholdSec, 4);
+    assert.equal(ok4Json.state.breathHoldThresholdSec, 4);
+
+    const bad = await fetch(`${url}/api/session/settings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ breathHoldThresholdSec: 12 }),
+    });
+    assert.equal(bad.status, 400);
+  } finally {
+    await appServer.close();
+  }
+
+  // 3. Replay explicitly tags Exhale auto-clear vs Manual clear + Jump-to-Overlap button + Keyboard-only Breath Unmeasured fallback
+  const baseLive = {
+    mode: 'code',
+    cameraUsed: true,
+    durationSec: 30.0,
+    restingBaseBpm: 66,
+    breathHoldThresholdSec: 4.0,
+    finalWpm: 72,
+    finalAcc: 97.0,
+    breathTrace: Array.from({ length: 31 }, (_, i) => ({ t: i, value: Math.sin(i * 0.8) })),
+    typos: [{ t: 14.5, wpm: 64, cursor: 20 }],
+  };
+  const autoClearModel = buildReplayModel({
+    ...baseLive,
+    holdZones: [{ start: 10.0, end: 16.0, durationSec: 6.0, clearedBy: 'live_exhale' }],
+    exhaleResets: [{ t: 16.0, reason: 'live_exhale' }],
+  });
+  assert.equal(autoClearModel.timingSequence.primaryClearanceTag, 'Exhale auto-clear');
+  assert.ok(autoClearModel.insights.exhaleText.includes('Exhale auto-clear'));
+
+  const manualClearModel = buildReplayModel({
+    ...baseLive,
+    holdZones: [{ start: 10.0, end: 16.0, durationSec: 6.0, clearedBy: 'keyboard_fallback' }],
+    exhaleResets: [{ t: 16.0, reason: 'keyboard_fallback' }],
+  });
+  assert.equal(manualClearModel.timingSequence.primaryClearanceTag, 'Manual clear');
+  assert.ok(manualClearModel.insights.exhaleText.includes('Manual clear'));
+
+  // Preview Replay exposes Jump to Overlap button (24.8s · Exhale auto-clear) & Readiness defaults to Keyboard-only · Breath Unmeasured
+  const prevVm = createStudioVm({ search: '?preview=replay' });
+  assert.equal(prevVm.getEl('jumpOverlapBtn').hidden, false);
+  assert.ok(prevVm.getEl('jumpOverlapBtnLabel').textContent.includes('24.8s'));
+  assert.ok(prevVm.getEl('jumpOverlapBtnLabel').textContent.includes('Exhale auto-clear'));
+  assert.ok(prevVm.getEl('liveReadinessStatus').textContent.includes('Keyboard-only · Breath Unmeasured'));
+
+  // Clicking 4s / 8s breath threshold buttons updates ARIA & sends /api/session/settings in live mode
+  const liveVm = createStudioVm();
+  await liveVm.flushMicrotasks();
+  liveVm.getEl('breathThresh4Btn').click();
+  await liveVm.flushMicrotasks();
+  assert.equal(liveVm.getEl('breathThresh4Btn').getAttribute('aria-pressed'), 'true');
+  assert.equal(liveVm.getEl('breathThresh6Btn').getAttribute('aria-pressed'), 'false');
+  assert.ok(liveVm.getEl('liveReadinessStatus').textContent.includes('4s'));
+  assert.ok(
+    liveVm.fetchCalls.some((c) => c.url === '/api/session/settings' && c.init.body.includes('"breathHoldThresholdSec":4')),
+    'Breath sensitivity click must sync /api/session/settings in live mode'
+  );
 });
 
 test('Standalone synthetic multi-char burst suppresses 180 WPM in Replay headline, top stat strip, SVG, scrub, and RAM history', async () => {

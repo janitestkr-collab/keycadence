@@ -409,19 +409,20 @@
     const safeStart = Math.max(0, Math.min(passageText.length, startChar));
     const safeEnd = Math.max(safeStart, Math.min(passageText.length, endChar));
     const required = [];
-    // Determine if safeStart begins inside leading auto-indent spaces immediately after a '\n'
     let inAutoIndent = false;
-    if (safeStart > 0) {
+    if (safeStart === 0) {
+      inAutoIndent = passageText[0] === ' ' || passageText[0] === '\t';
+    } else {
       let back = safeStart - 1;
-      while (back >= 0 && passageText[back] === ' ') back -= 1;
-      if (back >= 0 && passageText[back] === '\n') {
+      while (back >= 0 && (passageText[back] === ' ' || passageText[back] === '\t')) back -= 1;
+      if (back < 0 || passageText[back] === '\n') {
         inAutoIndent = true;
       }
     }
     for (let i = safeStart; i < safeEnd; i++) {
       const ch = passageText[i];
       if (inAutoIndent) {
-        if (ch === ' ') continue;
+        if (ch === ' ' || ch === '\t') continue;
         inAutoIndent = false;
       }
       required.push(i);
@@ -1099,9 +1100,23 @@
       }
     }
 
+    const breathHoldThresholdSec =
+      typeof exp.breathHoldThresholdSec === 'number' && Number.isFinite(exp.breathHoldThresholdSec)
+        ? exp.breathHoldThresholdSec
+        : typeof typ.breathHoldThresholdSec === 'number' && Number.isFinite(typ.breathHoldThresholdSec)
+          ? typ.breathHoldThresholdSec
+          : 6.0;
+    const holdThreshLabel = breathHoldThresholdSec.toFixed(1);
+
     const leadTimeSec = leadTimes.length > 0 ? leadTimes[0] : null;
     const minLeadSec = leadTimes.length > 0 ? Math.min(...leadTimes) : null;
     const maxLeadSec = leadTimes.length > 0 ? Math.max(...leadTimes) : null;
+    const primaryClearanceTag =
+      clearedHold && clearedHold.clearedBy === 'live_exhale'
+        ? 'Exhale auto-clear'
+        : clearedHold && clearedHold.clearedBy === 'keyboard_fallback'
+          ? 'Manual clear'
+          : null;
 
     const timingSequence = {
       leadTimeSec,
@@ -1116,6 +1131,7 @@
       primaryPulsePeakSec: primaryPeakPulse ? primaryPeakPulse.t : null,
       primaryPulsePeakDeltaBpm: primaryPeakPulse ? +primaryPeakPulse.deltaBpm.toFixed(1) : null,
       primaryExhaleSec: liveExhaleHold ? liveExhaleHold.end : null,
+      primaryClearanceTag,
       primarySettleSec:
         liveExhaleHold
           ? liveExhaleHold.settleSec
@@ -1196,8 +1212,8 @@
     } else if (holdZones.length === 0 && tensionCues.length > 0) {
       const cue = tensionCues[0];
       const cWord = tensionCues.length === 1 ? 'short tension cue' : 'short tension cues';
-      headlineHtml = `${tensionCues.length} ${cWord} (<em>${cue.durationSec.toFixed(1)}s</em>) cleared before reaching a 6s hold.`;
-      headlineText = `${tensionCues.length} ${cWord} (${cue.durationSec.toFixed(1)}s) cleared before reaching a 6s hold.`;
+      headlineHtml = `${tensionCues.length} ${cWord} (<em>${cue.durationSec.toFixed(1)}s</em>) cleared before reaching a ${holdThreshLabel}s hold.`;
+      headlineText = `${tensionCues.length} ${cWord} (${cue.durationSec.toFixed(1)}s) cleared before reaching a ${holdThreshLabel}s hold.`;
     } else if (holdZones.length === 0) {
       if (hasFullBreathCoverage) {
         headlineHtml = `Steady breath across the full sprint (${coveragePct}% valid coverage, ${validCovSecStr}/${totalDurStr}s) — <em>0 breath-hold zones</em> recorded.`;
@@ -1297,8 +1313,8 @@
       const cue = tensionCues[0];
       const pulseClause =
         cue.peakPulseDeltaBpm !== null ? ` with pulse at ${formatSignedBpm(cue.peakPulseDeltaBpm)} bpm` : '';
-      timingHtml = `<strong>${tensionCues.length} short tension ${tensionCues.length === 1 ? 'cue' : 'cues'}</strong> (${cue.durationSec.toFixed(1)}s${pulseClause}) occurred without crossing the full 6.0s breath-hold threshold.`;
-      timingText = `${tensionCues.length} short tension ${tensionCues.length === 1 ? 'cue' : 'cues'} (${cue.durationSec.toFixed(1)}s${pulseClause}) occurred without crossing the full 6.0s breath-hold threshold.`;
+      timingHtml = `<strong>${tensionCues.length} short tension ${tensionCues.length === 1 ? 'cue' : 'cues'}</strong> (${cue.durationSec.toFixed(1)}s${pulseClause}) occurred without crossing the full ${holdThreshLabel}s breath-hold threshold.`;
+      timingText = `${tensionCues.length} short tension ${tensionCues.length === 1 ? 'cue' : 'cues'} (${cue.durationSec.toFixed(1)}s${pulseClause}) occurred without crossing the full ${holdThreshLabel}s breath-hold threshold.`;
     } else if (holdZones.length === 0) {
       if (!breathMeasured) {
         timingHtml =
@@ -1353,30 +1369,31 @@
       const cue = tensionCues[0];
       const clearLabel =
         cue.clearedBy === 'live_exhale'
-          ? 'a smooth live exhale'
+          ? 'Exhale auto-clear'
           : cue.clearedBy === 'keyboard_fallback'
-            ? 'keyboard fallback (Shift+Space)'
+            ? 'Manual clear (Shift+Space)'
             : cue.clearedBy === 'breath_resumed'
               ? 'resumed breathing'
               : 'session end';
-      exhaleHtml = `Short tension cue (${cue.durationSec.toFixed(1)}s, below the 6.0s hold threshold) cleared at <strong>${cue.end.toFixed(1)}s</strong> via ${escapeHtml(clearLabel)}.`;
-      exhaleText = `Short tension cue (${cue.durationSec.toFixed(1)}s, below the 6.0s hold threshold) cleared at ${cue.end.toFixed(1)}s via ${clearLabel}.`;
+      exhaleHtml = `Short tension cue (${cue.durationSec.toFixed(1)}s, below the ${holdThreshLabel}s hold threshold) cleared at <strong>${cue.end.toFixed(1)}s</strong> via ${escapeHtml(clearLabel)}.`;
+      exhaleText = `Short tension cue (${cue.durationSec.toFixed(1)}s, below the ${holdThreshLabel}s hold threshold) cleared at ${cue.end.toFixed(1)}s via ${clearLabel}.`;
     } else if (holdZones.length === 0) {
       if (!breathMeasured) {
         exhaleHtml =
-          'Breath was unmeasured during this sprint (no valid breath signal), so breath-holds and exhale resets could not be evaluated.';
+          'Breath was unmeasured during this sprint (Keyboard-only · Breath Unmeasured fallback), so breath-holds and exhale resets could not be evaluated.';
         exhaleText = exhaleHtml;
       } else if (exhaleResets.length > 0) {
         const lastReset = exhaleResets[exhaleResets.length - 1];
-        exhaleHtml = `An exhale reset occurred at <strong>${lastReset.t.toFixed(1)}s</strong> before any hold crossed the 6.0s threshold.`;
-        exhaleText = `An exhale reset occurred at ${lastReset.t.toFixed(1)}s before any hold crossed the 6.0s threshold.`;
+        const tag = lastReset.reason === 'keyboard_fallback' ? 'Manual clear' : 'Exhale auto-clear';
+        exhaleHtml = `An exhale reset (${tag}) occurred at <strong>${lastReset.t.toFixed(1)}s</strong> before any hold crossed the ${holdThreshLabel}s threshold.`;
+        exhaleText = `An exhale reset (${tag}) occurred at ${lastReset.t.toFixed(1)}s before any hold crossed the ${holdThreshLabel}s threshold.`;
       } else if (peakPulseDeltaBpm !== null && restingBaseBpm !== null) {
         const pStr = formatSignedBpm(peakPulseDeltaBpm);
-        exhaleHtml = `No breath-hold crossed the 6.0s threshold, so no exhale reset was needed. Peak pulse stayed at <strong>${pStr} bpm</strong> vs your ${Math.round(restingBaseBpm)} bpm resting base.`;
-        exhaleText = `No breath-hold crossed the 6.0s threshold, so no exhale reset was needed. Peak pulse stayed at ${pStr} bpm vs your ${Math.round(restingBaseBpm)} bpm resting base.`;
+        exhaleHtml = `No breath-hold crossed the ${holdThreshLabel}s threshold, so no exhale reset was needed. Peak pulse stayed at <strong>${pStr} bpm</strong> vs your ${Math.round(restingBaseBpm)} bpm resting base.`;
+        exhaleText = `No breath-hold crossed the ${holdThreshLabel}s threshold, so no exhale reset was needed. Peak pulse stayed at ${pStr} bpm vs your ${Math.round(restingBaseBpm)} bpm resting base.`;
       } else {
         exhaleHtml =
-          'No breath-hold crossed the 6.0s threshold during this sprint, so no exhale reset was needed.';
+          `No breath-hold crossed the ${holdThreshLabel}s threshold during this sprint, so no exhale reset was needed.`;
         exhaleText = exhaleHtml;
       }
     } else if (clearedHold && clearedHold.clearedBy === 'live_exhale') {
@@ -1389,17 +1406,17 @@
       ) {
         const fromStr = formatSignedBpm(primaryPeakPulse.deltaBpm);
         const toStr = formatSignedBpm(settledDeltaBpm);
-        exhaleHtml = `Smooth exhale detected at <strong>${clearedHold.end.toFixed(1)}s</strong>; pulse moved from <strong>${fromStr}</strong> to <strong>${toStr} bpm</strong> over the next ${clearedHold.settleSec.toFixed(1)}s${wpmNote}.`;
-        exhaleText = `Smooth exhale detected at ${clearedHold.end.toFixed(1)}s; pulse moved from ${fromStr} to ${toStr} bpm over the next ${clearedHold.settleSec.toFixed(1)}s${wpmNote}.`;
+        exhaleHtml = `Exhale auto-clear detected at <strong>${clearedHold.end.toFixed(1)}s</strong>; pulse moved from <strong>${fromStr}</strong> to <strong>${toStr} bpm</strong> over the next ${clearedHold.settleSec.toFixed(1)}s${wpmNote}.`;
+        exhaleText = `Exhale auto-clear detected at ${clearedHold.end.toFixed(1)}s; pulse moved from ${fromStr} to ${toStr} bpm over the next ${clearedHold.settleSec.toFixed(1)}s${wpmNote}.`;
       } else {
-        exhaleHtml = `Smooth exhale detected at <strong>${clearedHold.end.toFixed(1)}s</strong>, clearing the ${clearedHold.durationSec.toFixed(1)}s breath-hold automatically${wpmNote}.`;
-        exhaleText = `Smooth exhale detected at ${clearedHold.end.toFixed(1)}s, clearing the ${clearedHold.durationSec.toFixed(1)}s breath-hold automatically${wpmNote}.`;
+        exhaleHtml = `Exhale auto-clear detected at <strong>${clearedHold.end.toFixed(1)}s</strong>, clearing the ${clearedHold.durationSec.toFixed(1)}s breath-hold automatically${wpmNote}.`;
+        exhaleText = `Exhale auto-clear detected at ${clearedHold.end.toFixed(1)}s, clearing the ${clearedHold.durationSec.toFixed(1)}s breath-hold automatically${wpmNote}.`;
       }
     } else if (clearedHold && clearedHold.clearedBy === 'keyboard_fallback') {
       const settleNote =
         clearedHold.settleSec !== null ? ` (pulse settled in ${clearedHold.settleSec.toFixed(1)}s)` : '';
-      exhaleHtml = `Keyboard fallback (<code>Shift+Space</code>) cleared the ${clearedHold.durationSec.toFixed(1)}s breath-hold at <strong>${clearedHold.end.toFixed(1)}s</strong>${settleNote}.`;
-      exhaleText = `Keyboard fallback (Shift+Space) cleared the ${clearedHold.durationSec.toFixed(1)}s breath-hold at ${clearedHold.end.toFixed(1)}s${settleNote}.`;
+      exhaleHtml = `Manual clear (<code>Shift+Space</code>) cleared the ${clearedHold.durationSec.toFixed(1)}s breath-hold at <strong>${clearedHold.end.toFixed(1)}s</strong>${settleNote}.`;
+      exhaleText = `Manual clear (Shift+Space) cleared the ${clearedHold.durationSec.toFixed(1)}s breath-hold at ${clearedHold.end.toFixed(1)}s${settleNote}.`;
     } else if (clearedHold && clearedHold.clearedBy === 'breath_resumed') {
       exhaleHtml = `Breathing oscillation resumed at <strong>${clearedHold.end.toFixed(1)}s</strong> after a ${clearedHold.durationSec.toFixed(1)}s flat trace (without a distinct steep exhale).`;
       exhaleText = `Breathing oscillation resumed at ${clearedHold.end.toFixed(1)}s after a ${clearedHold.durationSec.toFixed(1)}s flat trace (without a distinct steep exhale).`;
@@ -1575,6 +1592,7 @@
       breathValidCoverageSec: +breathValidCoverageSec.toFixed(1),
       breathCoverageRatio: +breathCoverageRatio.toFixed(3),
       breathMeasured,
+      breathHoldThresholdSec,
       breathRateBpm,
       restingBaseBpm,
       peakPulseDeltaBpm,
@@ -1614,8 +1632,200 @@
   }
 
   /* ========================================================================
-     Personal Syntax-Weakness Analysis, Targeted Drills & Strict Pattern JSON
-     (Strictly privacy-safe: schemaVersion + integer category counts ONLY)
+     Custom Code & git diff Parser + Tab/Indent Normalizer (RAM only)
+     ======================================================================== */
+  const CUSTOM_CODE_EXAMPLES = Object.freeze({
+    typescript: [
+      'diff --git a/src/cadence.ts b/src/cadence.ts',
+      'index 4a1b9c2..9e7f3a1 100644',
+      '--- a/src/cadence.ts',
+      '+++ b/src/cadence.ts',
+      '@@ -40,6 +40,8 @@ export function scoreWindow(frames: Frame[]): number {',
+      '-  const ok = frames.filter(f => f.valid);',
+      '+  const stable = frames.filter((f) => f.ok && f.deltaMs <= 42);',
+      '+\tif (stable.length === 0) return 0;',
+      '+\treturn Math.round(stable.reduce((sum, f) => sum + f.wpm, 0) / stable.length);',
+      ' }',
+    ].join('\n'),
+    python: [
+      'def normalize_spans(rows: list[tuple[int, float]]) -> dict[str, float]:',
+      '\tif not rows:',
+      '\t\treturn {"count": 0.0, "avg": 0.0}',
+      '\ttotal = sum(val for _, val in rows if val >= 0.0)',
+      '\treturn {"count": float(len(rows)), "avg": round(total / len(rows), 2)}',
+    ].join('\n'),
+    rust: [
+      'fn summarize_rates(samples: &[f64], limit: f64) -> Option<f64> {',
+      '\tlet valid: Vec<f64> = samples.iter().copied().filter(|&v| v >= 0.0 && v <= limit).collect();',
+      '\tif valid.is_empty() { return None; }',
+      '\tSome(valid.iter().sum::<f64>() / valid.len() as f64)',
+      '}',
+    ].join('\n'),
+    sql: [
+      'WITH clean_runs AS (',
+      '\tSELECT sprint_id, wpm::numeric AS rate, tags[1] AS primary_tag',
+      '\tFROM cadence_runs',
+      "\tWHERE typos <= 2 AND mode IN ('code', 'custom')",
+      ')',
+      'SELECT primary_tag, ROUND(AVG(rate), 1) AS avg_rate FROM clean_runs GROUP BY primary_tag;',
+    ].join('\n'),
+  });
+
+  function normalizeCodeLine(rawLine, tabWidth = 2) {
+    const raw = String(rawLine ?? '').replace(/\r/g, '');
+    const spaces = ' '.repeat(Math.max(1, Math.min(8, Math.floor(tabWidth) || 2)));
+    let text = '';
+    const origColMap = [];
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (ch === '\t') {
+        for (let k = 0; k < spaces.length; k++) {
+          text += ' ';
+          origColMap.push(i + 1);
+        }
+      } else {
+        text += ch;
+        origColMap.push(i + 1);
+      }
+    }
+    text = text.replace(/[ \t]+$/, '');
+    origColMap.length = text.length;
+    let leadingSpaces = 0;
+    while (leadingSpaces < text.length && text[leadingSpaces] === ' ') {
+      leadingSpaces += 1;
+    }
+    return {
+      rawText: raw,
+      text,
+      origColMap,
+      leadingSpaces,
+    };
+  }
+
+  function isGitDiffHeaderLine(line) {
+    return (
+      /^diff --git\s/.test(line) ||
+      /^index\s+[0-9a-f]+\.\.[0-9a-f]+/i.test(line) ||
+      /^---\s/.test(line) ||
+      /^\+\+\+\s/.test(line) ||
+      /^(old mode|new mode|deleted file mode|new file mode|rename from|rename to|similarity index|dissimilarity index|Binary files)\b/.test(line) ||
+      /^\\\s+No newline at end of file/.test(line)
+    );
+  }
+
+  function parsePastedCodeOrDiff(rawInput, tabWidth = 2) {
+    const normalizedRaw = String(rawInput ?? '').replace(/\r\n?/g, '\n');
+    const rawLines = normalizedRaw.split('\n');
+    const hasDiffGit = rawLines.some((l) => /^diff --git\s/.test(l));
+    const hasHunk = rawLines.some((l) => /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@/.test(l));
+    const hasUnifiedHeaders = rawLines.some((l) => /^---\s/.test(l)) && rawLines.some((l) => /^\+\+\+\s/.test(l));
+    const isGitDiff = Boolean(hasDiffGit || hasHunk || hasUnifiedHeaders);
+
+    const parsedLines = [];
+    let strippedHeaderCount = 0;
+    let strippedDeletedCount = 0;
+
+    if (isGitDiff) {
+      let inHunk = false;
+      let newLineNo = 1;
+      for (const line of rawLines) {
+        if (isGitDiffHeaderLine(line)) {
+          strippedHeaderCount += 1;
+          continue;
+        }
+        const hunkMatch = line.match(/^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
+        if (hunkMatch) {
+          inHunk = true;
+          newLineNo = Math.max(1, parseInt(hunkMatch[1], 10) || 1);
+          strippedHeaderCount += 1;
+          continue;
+        }
+        if (line.startsWith('-') && !line.startsWith('---')) {
+          strippedDeletedCount += 1;
+          continue;
+        }
+        if (line.startsWith('+') && !line.startsWith('+++')) {
+          const contentRaw = line.slice(1);
+          const norm = normalizeCodeLine(contentRaw, tabWidth);
+          if (norm.text.trim().length > 0) {
+            parsedLines.push({
+              index: parsedLines.length,
+              lineNumber: newLineNo,
+              sourceType: 'added',
+              ...norm,
+            });
+          }
+          newLineNo += 1;
+          continue;
+        }
+        if (inHunk && line.startsWith(' ')) {
+          const contentRaw = line.slice(1);
+          const norm = normalizeCodeLine(contentRaw, tabWidth);
+          if (norm.text.trim().length > 0) {
+            parsedLines.push({
+              index: parsedLines.length,
+              lineNumber: newLineNo,
+              sourceType: 'context',
+              ...norm,
+            });
+          }
+          newLineNo += 1;
+        }
+      }
+      const addedIndices = parsedLines.filter((l) => l.sourceType === 'added').map((l) => l.index);
+      const preferred = addedIndices.length > 0 ? addedIndices : parsedLines.map((l) => l.index);
+      const defaultSelectedIndices = preferred.slice(0, Math.min(3, preferred.length));
+      return {
+        isGitDiff: true,
+        lines: parsedLines,
+        addedCount: addedIndices.length,
+        strippedHeaderCount,
+        strippedDeletedCount,
+        defaultSelectedIndices,
+      };
+    }
+
+    for (let i = 0; i < rawLines.length; i++) {
+      const norm = normalizeCodeLine(rawLines[i], tabWidth);
+      if (norm.text.trim().length === 0) continue;
+      parsedLines.push({
+        index: parsedLines.length,
+        lineNumber: i + 1,
+        sourceType: 'code',
+        ...norm,
+      });
+    }
+    const defaultSelectedIndices = parsedLines.map((l) => l.index);
+    return {
+      isGitDiff: false,
+      lines: parsedLines,
+      addedCount: 0,
+      strippedHeaderCount: 0,
+      strippedDeletedCount: 0,
+      defaultSelectedIndices,
+    };
+  }
+
+  function buildSelectedCustomCodeText(parsed, selectedIndices = null) {
+    if (!parsed || !Array.isArray(parsed.lines) || parsed.lines.length === 0) {
+      return { text: '', lines: [], lineNumbers: [] };
+    }
+    const chosenSet =
+      Array.isArray(selectedIndices) && selectedIndices.length > 0
+        ? new Set(selectedIndices)
+        : new Set(parsed.defaultSelectedIndices || parsed.lines.map((l) => l.index));
+    const chosen = parsed.lines.filter((l) => chosenSet.has(l.index));
+    const finalLines = chosen.length > 0 ? chosen : parsed.lines.slice(0, Math.min(3, parsed.lines.length));
+    return {
+      text: finalLines.map((l) => l.text).join('\n').slice(0, 1200),
+      lines: finalLines,
+      lineNumbers: finalLines.map((l) => l.lineNumber),
+    };
+  }
+
+  /* ========================================================================
+     Personal Syntax-Weakness Analysis, Multi-Language Drills & Strict Pattern JSON
+     (Strictly privacy-safe: schemaVersion + integer counts + optional integer progression)
      ======================================================================== */
   const SYNTAX_CATEGORY_KEYS = Object.freeze([
     'parentheses',
@@ -1626,7 +1836,18 @@
     'quotes',
   ]);
   const SYNTAX_CATEGORY_SET = new Set(SYNTAX_CATEGORY_KEYS);
+  const PATTERN_LANGUAGES = Object.freeze(['typescript', 'python', 'rust', 'sql']);
+  const PATTERN_LANGUAGE_SET = new Set(PATTERN_LANGUAGES);
+  const PATTERN_LANGUAGE_LABELS = Object.freeze({
+    typescript: 'TypeScript',
+    python: 'Python',
+    rust: 'Rust',
+    sql: 'SQL',
+  });
+  const PATTERN_DEPTHS = Object.freeze(['standard', 'deep']);
+  const PATTERN_DEPTH_SET = new Set(PATTERN_DEPTHS);
   const PATTERN_SCHEMA_VERSION = 1;
+  const MAX_PROGRESSION_RUNS = 5;
   const MIN_RECOMMEND_OPPORTUNITIES = 3;
   const MIN_RECOMMEND_TYPOS = 2;
 
@@ -1639,98 +1860,935 @@
     quotes: Object.freeze({ label: 'Quotes', symbols: '"" \'\' ``' }),
   });
 
-  const SYNTAX_DRILL_BANK = Object.freeze({
+  const MULTI_LANG_DRILL_BANK = Object.freeze({
     parentheses: Object.freeze({
-      drill: Object.freeze([
-        'const score = clamp(Math.round((raw + bias) * scale(rate)), 0, 100);',
-        'return formatRow(parseKey(line.trim()), (idx + 1), getLabel(mode));',
-        'const avg = sum(values.map((v) => Math.max(0, (v - min)))) / len;',
-        'if (isReady(state) && (hasToken(user) || isLocal(host))) run(job);',
-        'emit(buildEvent(now(), (step + 1), normalize(input.slice(0, 8))));',
-        'const pair = zip(keys.filter((k) => ok(k)), vals.map((v) => fix(v)));',
-      ]),
-      unseen: Object.freeze([
-        'const delta = round(Math.abs((nextVal - prevVal) / Math.max(1, base)));',
-        'return checkSpan(sliceRun(log, (start + 1)), verify(total(items)));',
-        'const peak = Math.max(0, calcRate(count(hits), Math.max(1, span)));',
-      ]),
+      typescript: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'const score = clamp(Math.round((raw + bias) * scale(rate)), 0, 100);',
+            'return formatRow(parseKey(line.trim()), (idx + 1), getLabel(mode));',
+            'const avg = sum(values.map((v) => Math.max(0, (v - min)))) / len;',
+            'if (isReady(state) && (hasToken(user) || isLocal(host))) run(job);',
+            'emit(buildEvent(now(), (step + 1), normalize(input.slice(0, 8))));',
+            'const pair = zip(keys.filter((k) => ok(k)), vals.map((v) => fix(v)));',
+          ]),
+          unseen: Object.freeze([
+            'const delta = round(Math.abs((nextVal - prevVal) / Math.max(1, base)));',
+            'return checkSpan(sliceRun(log, (start + 1)), verify(total(items)));',
+            'const peak = Math.max(0, calcRate(count(hits), Math.max(1, span)));',
+            'const gap = Math.min(cap, computeLead(parseTime(a), (endSec - startSec)));',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'const norm = clamp(scale(Math.round((raw(x) + offset(y)) / Math.max(1, span(z)))), 0, 100);',
+            'return mapRow(filterSpan(rows.map((r) => parseItem(r.trim())), (item) => ok(item)));',
+            'const pace = Math.round(avg(ticks.filter((t) => valid(t)).map((t) => rate(t, base(t)))));',
+            'if (verify(checkWindow(start(a), end(b))) && (canRun(cfg) || hasScope(mode(user)))) go();',
+            'emit(wrap(buildTrace(now(), slice(items, (lo + 1), Math.min(hi, len(items))))));',
+            'const out = reduce(zip(left.map((v) => clean(v)), right.map((v) => clamp(v, 0, 9))));',
+          ]),
+          unseen: Object.freeze([
+            'const drift = round(Math.abs(mean(vals.map((v) => (v - base(v)))) / Math.max(1, count(vals))));',
+            'return scoreLine(extract(slice(buf, (start + 1), end(buf))), verify(sum(hits)));',
+            'const peak = Math.max(0, round(ratio(count(ok(runs)), Math.max(1, total(runs)))));',
+            'const lead = Math.min(maxSec, calcGap(first(holds), Math.max(0, typoTime(last(err)))));',
+          ]),
+        }),
+      }),
+      python: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'score = clamp(round((raw + bias) * scale(rate)), 0, 100)',
+            'return format_row(parse_key(line.strip()), (idx + 1), get_label(mode))',
+            'avg = sum(max(0, (val - low)) for val in values) / max(1, len(values))',
+            'if is_ready(state) and (has_token(user) or is_local(host)): run(job)',
+            'emit(build_event(now(), (step + 1), normalize(text.strip())))',
+            'pairs = list(zip(filter(is_ok, keys), map(clean_val, vals)))',
+          ]),
+          unseen: Object.freeze([
+            'delta = round(abs((next_val - prev_val) / max(1, base)), 2)',
+            'return check_span(slice_run(log, (start + 1)), verify(total(items)))',
+            'peak = max(0, calc_rate(count(hits), max(1, len(span))))',
+            'gap = min(cap, compute_lead(parse_sec(a), (end_sec - start_sec)))',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'norm = clamp(round((raw(x) + offset(y)) / max(1, span(z))), 0, 100)',
+            'return map_row(list(filter(ok, map(parse_item, clean_rows(rows)))))',
+            'pace = round(mean(list(map(lambda t: rate(t, base(t)), valid(ticks)))))',
+            'if verify(check_win(start(a), end(b))) and (can_run(cfg) or has_scope(user)): go()',
+            'emit(wrap(build_trace(now(), slice_items(items, (lo + 1), min(hi, len(items))))))',
+            'out = list(zip(map(clean, left(rows)), map(lambda v: clamp(v, 0, 9), right(rows))))',
+          ]),
+          unseen: Object.freeze([
+            'drift = round(abs(mean(list(map(delta, vals))) / max(1, count(vals))), 2)',
+            'return score_line(extract(slice_buf(buf, (start + 1))), verify(sum(hits)))',
+            'peak = max(0, round(ratio(count(ok(runs)), max(1, total(runs))), 1))',
+            'lead = min(max_sec, calc_gap(first(holds), max(0, typo_time(last(err)))))',
+          ]),
+        }),
+      }),
+      rust: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'let score = clamp(((raw + bias) * scale(rate)).round(), (0.0, 100.0));',
+            'return format_row(parse_key(line.trim()), (idx + 1), label(mode));',
+            'let avg = sum(values.iter().map(|v| (v - low).max(0.0))) / len.max(1);',
+            'if is_ready(state) && (has_token(user) || is_local(host)) { run(job); }',
+            'emit(build_event(now(), (step + 1), normalize(input.trim())));',
+            'let pairs = zip(filter_ok(keys), map_clean(vals)).collect();',
+          ]),
+          unseen: Object.freeze([
+            'let delta = round_to(((next_val - prev_val).abs() / base.max(1.0)), 2);',
+            'return check_span(slice_run(log, (start + 1)), verify(total(items)));',
+            'let peak = calc_rate(count(hits), span.max(1)).max(0.0);',
+            'let gap = compute_lead(parse_sec(a), (end_sec - start_sec)).min(cap);',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'let norm = clamp(scale(((raw(x) + offset(y)) / span(z).max(1.0)).round()), (0.0, 100.0));',
+            'return map_row(filter_span(parse_all(rows.iter().map(|r| clean(r))), ok));',
+            'let pace = mean(ticks.iter().filter(|t| valid(t)).map(|t| rate(t, base(t)))).round();',
+            'if verify(check_win(start(a), end(b))) && (can_run(cfg) || has_scope(mode(u))) { go(); }',
+            'emit(wrap(build_trace(now(), slice(items, (lo + 1), hi.min(len(items))))));',
+            'let out = fold_pairs(zip(clean_all(left), clamp_all(right, (0, 9))));',
+          ]),
+          unseen: Object.freeze([
+            'let drift = round_to((mean(deltas(vals)).abs() / count(vals).max(1) as f64), 2);',
+            'return score_line(extract(slice_buf(buf, (start + 1))), verify(sum(hits)));',
+            'let peak = ratio(count(ok(runs)), total(runs).max(1)).round().max(0.0);',
+            'let lead = calc_gap(first(holds), typo_time(last(err)).max(0.0)).min(max_sec);',
+          ]),
+        }),
+      }),
+      sql: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'SELECT ROUND(AVG((wpm + bias) * COALESCE(scale, 1)), 1) FROM runs WHERE (typos <= 2);',
+            'SELECT COALESCE(NULLIF(TRIM(tag), \'\'), LOWER(mode)) FROM sessions WHERE (ok = 1);',
+            'SELECT MAX(0, ROUND(SUM(hits) / GREATEST(1, COUNT(id)), 2)) FROM check_runs;',
+            'SELECT sprint_id FROM cadence WHERE (wpm >= 60 AND (typos = 0 OR acc >= 98));',
+            'SELECT LEAST(100, GREATEST(0, ROUND((ok_cnt * 100.0) / GREATEST(1, total)))) FROM stats;',
+            'SELECT CONCAT(UPPER(lang), \'-\', CAST(COUNT(DISTINCT(run_id)) AS TEXT)) FROM drills;',
+          ]),
+          unseen: Object.freeze([
+            'SELECT ROUND(ABS((next_rate - prev_rate) / GREATEST(1, base_cnt)), 2) FROM checks;',
+            'SELECT COALESCE(MIN(ROUND(lead_sec, 1)), 0) FROM holds WHERE (dur >= GREATEST(4, cap));',
+            'SELECT GREATEST(0, ROUND(COUNT(hits) / GREATEST(1, SUM(span_len)), 2)) FROM logs;',
+            'SELECT LEAST(cap, ABS(EXTRACT(EPOCH FROM (end_at - start_at)))) FROM sprints;',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'SELECT ROUND(GREATEST(0, LEAST(100, AVG((wpm + COALESCE(bias, 0)) / GREATEST(1, div)))), 1) FROM runs;',
+            'SELECT COALESCE(LOWER(TRIM(NULLIF(tag, \'\'))), UPPER(SUBSTR(mode, 1, 4))) FROM sessions;',
+            'SELECT sprint_id FROM runs WHERE (ok = 1 AND (ROUND(acc, 1) >= 97 OR (typos <= 1 AND wpm >= 65)));',
+            'SELECT ROUND(SUM(GREATEST(0, (ok_cnt - err_cnt))) / GREATEST(1, COUNT(DISTINCT(run_id))), 2) FROM stats;',
+            'SELECT CONCAT(LOWER(lang), \':\', CAST(ROUND(AVG(COALESCE(wpm, 0)), 1) AS TEXT)) FROM drills;',
+            'SELECT MAX(COALESCE(ROUND(ABS(end_sec - start_sec), 1), 0)) FROM holds WHERE (dur >= LEAST(6, cap));',
+          ]),
+          unseen: Object.freeze([
+            'SELECT ROUND(ABS(AVG(next_val - prev_val)) / GREATEST(1, COUNT(DISTINCT(id))), 2) FROM checks;',
+            'SELECT COALESCE(ROUND(MIN(GREATEST(0, (typo_sec - hold_sec))), 1), 0) FROM overlaps;',
+            'SELECT GREATEST(0, ROUND(SUM(CASE WHEN (err = 0) THEN 1 ELSE 0 END) / GREATEST(1, COUNT(id)), 2)) FROM runs;',
+            'SELECT LEAST(max_sec, ROUND(ABS(COALESCE(end_sec, 0) - COALESCE(start_sec, 0)), 1)) FROM spans;',
+          ]),
+        }),
+      }),
     }),
     braces: Object.freeze({
-      drill: Object.freeze([
-        'const cfg = { mode: { strict: true }, retry: { max: 3, gap: 1 } };',
-        'const { host, meta: { env, tag } } = { host: 1, meta: { env: 2, tag: 3 } };',
-        'function pick({ id, range: { lo, hi } }) { return { id, span: { lo, hi } }; }',
-        'const patch = { user: { role: 1 }, flags: { dry: true }, next: {} };',
-        'for (const { key, val } of list) { out[key] = { raw: val, ok: true }; }',
-        'const tree = { root: { left: { n: 1 }, right: { n: 2 } }, depth: 2 };',
-      ]),
-      unseen: Object.freeze([
-        'const snap = { stats: { wpm: 72, acc: 98 }, drill: { step: 4 } };',
-        'function wrap({ a, b }) { return { first: { a }, second: { b } }; }',
-        'const plan = { phase: { id: 1 }, limits: { min: 2, max: 6 } };',
-      ]),
+      typescript: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'const cfg = { mode: { strict: true }, retry: { max: 3, gap: 1 } };',
+            'const { host, meta: { env, tag } } = { host: 1, meta: { env: 2, tag: 3 } };',
+            'function pick({ id, range: { lo, hi } }) { return { id, span: { lo, hi } }; }',
+            'const patch = { user: { role: 1 }, flags: { dry: true }, next: {} };',
+            'for (const { key, val } of list) { out[key] = { raw: val, ok: true }; }',
+            'const tree = { root: { left: { n: 1 }, right: { n: 2 } }, depth: 2 };',
+          ]),
+          unseen: Object.freeze([
+            'const snap = { stats: { wpm: 72, acc: 98 }, drill: { step: 4 } };',
+            'function wrap({ a, b }) { return { first: { a }, second: { b } }; }',
+            'const plan = { phase: { id: 1 }, limits: { min: 2, max: 6 } };',
+            'const state = { cam: { ok: true }, breath: { hold: 6, clear: 1 } };',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'const cfg = { io: { net: { local: true }, cam: { fps: 30 } }, ui: { theme: { id: 1 } } };',
+            'function merge({ a: { x, y }, b: { z } }) { return { out: { pair: { x, y }, z } }; }',
+            'const map = { root: { left: { leaf: { v: 1 } }, right: { leaf: { v: 2 } } } };',
+            'const { run: { id, meta: { mode, cap } } } = { run: { id: 1, meta: { mode: 2, cap: 6 } } };',
+            'for (const { id, info: { rate } } of rows) { acc[id] = { data: { rate, ok: true } }; }',
+            'const diff = { before: { span: { s: 0, e: 6 } }, after: { span: { s: 0, e: 6 } } };',
+          ]),
+          unseen: Object.freeze([
+            'const snap = { run: { stats: { wpm: 74, acc: 99 }, cue: { sec: 6 } }, ok: true };',
+            'function pack({ k, v: { lo, hi } }) { return { item: { k, box: { lo, hi } } }; }',
+            'const tree = { top: { mid: { low: { cnt: 4 } }, alt: { cnt: 1 } } };',
+            'const opts = { bio: { pulse: { base: 64 }, breath: { thresh: 4 } }, ram: {} };',
+          ]),
+        }),
+      }),
+      python: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'cfg = {"mode": {"strict": True}, "retry": {"max": 3, "gap": 1}}',
+            'node = {"id": 1, "meta": {"env": "local", "tag": "ram"}}',
+            'patch = {"user": {"role": 1}, "flags": {"dry": True}, "next": {}}',
+            'out = {k: {"raw": v, "ok": True} for k, v in items}',
+            'tree = {"root": {"left": {"n": 1}, "right": {"n": 2}}, "depth": 2}',
+            'msg = f"wpm={stats[\'wpm\']} acc={stats[\'acc\']} hold={cue[\'sec\']}"',
+          ]),
+          unseen: Object.freeze([
+            'snap = {"stats": {"wpm": 72, "acc": 98}, "drill": {"step": 4}}',
+            'plan = {"phase": {"id": 1}, "limits": {"min": 2, "max": 6}}',
+            'state = {"cam": {"ok": True}, "breath": {"hold": 6, "clear": 1}}',
+            'row = {"first": {"a": 1}, "second": {"b": 2}, "meta": {"ok": True}}',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'cfg = {"io": {"net": {"local": True}, "cam": {"fps": 30}}, "ui": {"id": 1}}',
+            'tree = {"root": {"left": {"leaf": {"v": 1}}, "right": {"leaf": {"v": 2}}}}',
+            'out = {k: {"data": {"rate": v, "meta": {"ok": True}}} for k, v in rows}',
+            'diff = {"before": {"span": {"s": 0, "e": 6}}, "after": {"span": {"s": 0, "e": 6}}}',
+            'fmt = f"{run[\'id\']}:{run[\'wpm\']}:{meta[\'lang\']}:{meta[\'depth\']}"',
+            'box = {"a": {"b": {"c": 1}}, "d": {"e": {"f": 2}}}',
+          ]),
+          unseen: Object.freeze([
+            'snap = {"run": {"stats": {"wpm": 74, "acc": 99}, "cue": {"sec": 6}}, "ok": True}',
+            'pack = {"item": {"k": 1, "box": {"lo": 0, "hi": 8}}, "tag": {"v": 1}}',
+            'opts = {"bio": {"pulse": {"base": 64}, "breath": {"thresh": 4}}, "ram": {}}',
+            'graph = {"top": {"mid": {"low": {"cnt": 4}}, "alt": {"cnt": 1}}}',
+          ]),
+        }),
+      }),
+      rust: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'let cfg = Config { mode: Mode { strict: true }, retry: Retry { max: 3 } };',
+            'fn pick(Span { lo, hi }: Span) -> BoxSpan { BoxSpan { lo, hi } }',
+            'match state { State::Calm { wpm } => { emit(wpm); } State::Hold { sec } => { cue(sec); } }',
+            'if ok { let row = Row { id: 1, meta: Meta { tag: 2 } }; push(row); }',
+            'for Item { key, val } in list { map.insert(key, Entry { val, ok: true }); }',
+            'let msg = format!("wpm={} acc={} hold={}", wpm, acc, sec);',
+          ]),
+          unseen: Object.freeze([
+            'let snap = Snap { stats: Stats { wpm: 72, acc: 98 }, drill: Drill { step: 4 } };',
+            'fn wrap(Pair { a, b }: Pair) -> Out { Out { first: a, second: b } }',
+            'let plan = Plan { phase: Phase { id: 1 }, limits: Limits { min: 2, max: 6 } };',
+            'if ready { let cue = Cue { hold: 6, clear: 1 }; apply(cue); }',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'let cfg = Root { io: Io { cam: Cam { fps: 30 } }, ui: Ui { theme: Theme { id: 1 } } };',
+            'match ev { Ev::Key { idx } => { if idx > 0 { log(Key { idx }); } } Ev::End {} => {} }',
+            'fn pack(In { a: Sub { x }, b: Sub { x: y } }: In) -> Out { Out { sub: Sub { x: x + y } } }',
+            'let out = format!("{}:{}:{}:{}", run.id, run.wpm, meta.lang, meta.depth);',
+            'for Row { id, data: Data { rate } } in rows { store(Rec { id, data: Data { rate } }); }',
+            'let diff = Diff { before: Span { s: 0, e: 6 }, after: Span { s: 0, e: 6 } };',
+          ]),
+          unseen: Object.freeze([
+            'let snap = Top { run: Run { stats: Stats { wpm: 74 }, cue: Cue { sec: 6 } } };',
+            'fn box_span(Arg { k, lo, hi }: Arg) -> Item { Item { k, span: Span { lo, hi } } }',
+            'let opts = Opts { bio: Bio { pulse: Base { bpm: 64 }, breath: Thresh { sec: 4 } } };',
+            'match res { Ok(Val { n }) => { emit(Out { n }); } Err(Fail { code }) => { warn(code); } }',
+          ]),
+        }),
+      }),
+      sql: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'SELECT \'{"mode": {"strict": true}, "retry": {"max": 3}}\'::jsonb AS cfg;',
+            'SELECT \'{"stats": {"wpm": 72}, "meta": {"tag": "ram"}}\'::jsonb AS snap;',
+            'SELECT jsonb_set(\'{"a": {"b": 1}}\'::jsonb, \'{a,b}\', \'2\') AS next_cfg;',
+            'SELECT ARRAY[\'{1,2}\', \'{3,4}\']::text[] AS pairs, \'{0,1}\'::int[] AS mask;',
+            'SELECT \'{"user": {"role": 1}, "flags": {"dry": true}}\'::jsonb AS patch;',
+            'SELECT \'{"root": {"left": 1, "right": 2}}\'::jsonb -> \'root\' AS tree;',
+          ]),
+          unseen: Object.freeze([
+            'SELECT \'{"stats": {"wpm": 72, "acc": 98}, "drill": {"step": 4}}\'::jsonb AS snap;',
+            'SELECT \'{"phase": {"id": 1}, "limits": {"min": 2, "max": 6}}\'::jsonb AS plan;',
+            'SELECT \'{"cam": {"ok": true}, "breath": {"hold": 6}}\'::jsonb AS state;',
+            'SELECT jsonb_set(\'{"first": {"a": 1}, "second": {"b": 2}}\'::jsonb, \'{first,a}\', \'3\');',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'SELECT \'{"io": {"net": {"local": true}, "cam": {"fps": 30}}, "ui": {"id": 1}}\'::jsonb;',
+            'SELECT \'{"root": {"left": {"v": 1}, "right": {"v": 2}}}\'::jsonb AS tree;',
+            'SELECT jsonb_set(\'{"run": {"meta": {"cap": 6}}}\'::jsonb, \'{run,meta,cap}\', \'8\');',
+            'SELECT \'{"before": {"span": {"s": 0, "e": 6}}, "after": {"span": {"s": 0, "e": 6}}}\'::jsonb;',
+            'SELECT \'{"a": {"b": {"c": 1}}, "d": {"e": {"f": 2}}}\'::jsonb AS nested;',
+            'SELECT \'{{"1","2"},{"3","4"}}\'::text[][] AS grid, \'{0,1}\'::int[] AS idx;',
+          ]),
+          unseen: Object.freeze([
+            'SELECT \'{"run": {"stats": {"wpm": 74}, "cue": {"sec": 6}}, "ok": true}\'::jsonb;',
+            'SELECT \'{"item": {"k": 1, "box": {"lo": 0, "hi": 8}}, "tag": {"v": 1}}\'::jsonb;',
+            'SELECT \'{"bio": {"pulse": {"base": 64}, "breath": {"thresh": 4}}}\'::jsonb;',
+            'SELECT \'{"top": {"mid": {"low": {"cnt": 4}}, "alt": {"cnt": 1}}}\'::jsonb;',
+          ]),
+        }),
+      }),
     }),
     brackets: Object.freeze({
-      drill: Object.freeze([
-        'const grid = [[1, 2], [3, 4], [5, 6]]; const cell = grid[1][0];',
-        'const [head, [mid, tail]] = [rows[0], [rows[1], rows[2]]];',
-        'out[idx] = [matrix[row][col], bounds[0], bounds[1]];',
-        'const pairs = [[a[0], b[0]], [a[1], b[1]], [a[2], b[2]]];',
-        'let [x, y] = [pts[0][0], pts[0][1]]; stack[top] = [x, y];',
-        'const view = [buf[lo], buf[mid], buf[hi]]; cache[slot] = view[0];',
-      ]),
-      unseen: Object.freeze([
-        'const [first, last] = [spans[0][0], spans[len - 1][1]];',
-        'buckets[key] = [scores[0], scores[1], [minIdx[0], maxIdx[0]]];',
-        'const mat = [[0, 1], [2, 3]]; result[0] = mat[1][1];',
-      ]),
+      typescript: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'const grid = [[1, 2], [3, 4], [5, 6]]; const cell = grid[1][0];',
+            'const [head, [mid, tail]] = [rows[0], [rows[1], rows[2]]];',
+            'out[idx] = [matrix[row][col], bounds[0], bounds[1]];',
+            'const pairs = [[a[0], b[0]], [a[1], b[1]], [a[2], b[2]]];',
+            'let [x, y] = [pts[0][0], pts[0][1]]; stack[top] = [x, y];',
+            'const view = [buf[lo], buf[mid], buf[hi]]; cache[slot] = view[0];',
+          ]),
+          unseen: Object.freeze([
+            'const [first, last] = [spans[0][0], spans[len - 1][1]];',
+            'buckets[key] = [scores[0], scores[1], [minIdx[0], maxIdx[0]]];',
+            'const mat = [[0, 1], [2, 3]]; result[0] = mat[1][1];',
+            'const slice = [rows[lo][0], rows[hi][1]]; out[0] = slice[1];',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'const cube = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]; const val = cube[1][0][1];',
+            'const [[a0, a1], [b0, b1]] = [[rows[0][0], rows[0][1]], [rows[1][0], rows[1][1]]];',
+            'table[row][col] = [grid[row][0], grid[row][1], [bounds[0], bounds[1]]];',
+            'const hops = [[src[0][1], dst[0][1]], [src[1][0], dst[1][0]]];',
+            'cache[slot][idx] = [buf[0][lo], buf[1][hi], meta[key][0]];',
+            'let [p, [q, [r]]] = [arr[0], [arr[1], [arr[2]]]]; out[0] = r;',
+          ]),
+          unseen: Object.freeze([
+            'const [[s0, e0], [s1, e1]] = [[spans[0][0], spans[0][1]], [spans[1][0], spans[1][1]]];',
+            'buckets[cat][0] = [runs[0][0], runs[1][0], [lo[0], hi[0]]];',
+            'const mat = [[[0, 1], [2, 3]], [[4, 5], [6, 7]]]; out[0][1] = mat[1][0][1];',
+            'const pick = [grid[r][c], [vals[0][0], vals[1][1]]]; slot[0] = pick[0];',
+          ]),
+        }),
+      }),
+      python: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'grid = [[1, 2], [3, 4], [5, 6]]; cell = grid[1][0]',
+            'rows: list[list[int]] = [[vals[0], vals[1]], [vals[2], vals[3]]]',
+            'out[idx] = [matrix[row][col], bounds[0], bounds[1]]',
+            'pairs = [[a[0], b[0]], [a[1], b[1]], [a[2], b[2]]]',
+            'view = [buf[lo], buf[mid], buf[hi]]; cache[slot] = view[0]',
+            'spans: list[int] = [pts[0][0], pts[0][1], pts[1][0]]',
+          ]),
+          unseen: Object.freeze([
+            'bounds = [spans[0][0], spans[-1][1], rows[0][1]]',
+            'buckets[key] = [scores[0], scores[1], [min_idx[0], max_idx[0]]]',
+            'mat = [[0, 1], [2, 3]]; result[0] = mat[1][1]',
+            'picked: list[int] = [grid[lo][0], grid[hi][1]]; out[0] = picked[1]',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'cube = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]; val = cube[1][0][1]',
+            'table[row][col] = [grid[row][0], grid[row][1], [bounds[0], bounds[1]]]',
+            'typed: dict[str, list[list[int]]] = {"a": [[rows[0][0], rows[0][1]]]}',
+            'hops = [[src[0][1], dst[0][1]], [src[1][0], dst[1][0]]]',
+            'cache[slot][idx] = [buf[0][lo], buf[1][hi], meta[key][0]]',
+            'nested = [arr[0][0], [arr[1][0], [arr[2][0]]]]; out[0] = nested[0]',
+          ]),
+          unseen: Object.freeze([
+            'pairs = [[spans[0][0], spans[0][1]], [spans[1][0], spans[1][1]]]',
+            'buckets[cat][0] = [runs[0][0], runs[1][0], [lo[0], hi[0]]]',
+            'mat = [[[0, 1], [2, 3]], [[4, 5], [6, 7]]]; out[0][1] = mat[1][0][1]',
+            'pick: list[list[int]] = [[grid[r][c]], [vals[0][0], vals[1][1]]]',
+          ]),
+        }),
+      }),
+      rust: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'let grid: [[i32; 2]; 3] = [[1, 2], [3, 4], [5, 6]]; let cell = grid[1][0];',
+            'let [head, mid, tail] = [rows[0], rows[1], rows[2]];',
+            'out[idx] = [matrix[row][col], bounds[0], bounds[1]];',
+            'let pairs = [[a[0], b[0]], [a[1], b[1]], [a[2], b[2]]];',
+            'let view = [buf[lo], buf[mid], buf[hi]]; cache[slot] = view[0];',
+            'let slice: &[i32] = &nums[lo..hi]; totals[0] = slice[0];',
+          ]),
+          unseen: Object.freeze([
+            'let [first, last] = [spans[0][0], spans[len - 1][1]];',
+            'buckets[key] = [scores[0], scores[1], min_idx[0], max_idx[0]];',
+            'let mat = [[0, 1], [2, 3]]; result[0] = mat[1][1];',
+            'let pick = [rows[lo][0], rows[hi][1]]; out[0] = pick[1];',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'let cube: [[[i32; 2]; 2]; 2] = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]; let v = cube[1][0][1];',
+            'let [[a0, a1], [b0, b1]] = [[rows[0][0], rows[0][1]], [rows[1][0], rows[1][1]]];',
+            'table[row][col] = [grid[row][0], grid[row][1], bounds[0], bounds[1]];',
+            'let hops = [[src[0][1], dst[0][1]], [src[1][0], dst[1][0]]];',
+            'cache[slot][idx] = [buf[0][lo], buf[1][hi], meta[key][0]];',
+            'let segs = [&arr[0..2], &arr[2..4]]; out[0] = segs[1][0];',
+          ]),
+          unseen: Object.freeze([
+            'let [[s0, e0], [s1, e1]] = [[spans[0][0], spans[0][1]], [spans[1][0], spans[1][1]]];',
+            'buckets[cat][0] = [runs[0][0], runs[1][0], lo[0], hi[0]];',
+            'let mat = [[[0, 1], [2, 3]], [[4, 5], [6, 7]]]; out[0][1] = mat[1][0][1];',
+            'let pick = [[grid[r][c], vals[0][0]], [vals[1][0], vals[1][1]]];',
+          ]),
+        }),
+      }),
+      sql: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'SELECT tags[1], tags[2], scores[1][2] FROM runs WHERE flags[1] = 1;',
+            'SELECT ARRAY[wpm[1], wpm[2]], bounds[1:2] FROM metrics;',
+            'SELECT matrix[1][1], matrix[2][2], slots[idx] FROM grid_rows;',
+            'SELECT ARRAY[a[1], b[1]], ARRAY[a[2], b[2]] FROM pairs;',
+            'SELECT buf[lo], buf[mid], buf[hi] FROM trace_windows WHERE ok[1];',
+            'SELECT spans[1][1], spans[1][2], hits[1] FROM drill_logs;',
+          ]),
+          unseen: Object.freeze([
+            'SELECT spans[1][1], spans[2][2], tags[1] FROM check_runs;',
+            'SELECT ARRAY[scores[1], scores[2]], bounds[1], bounds[2] FROM stats;',
+            'SELECT mat[1][2], mat[2][1], result[1] FROM cadence_grid;',
+            'SELECT rows[lo][1], rows[hi][2], out[1] FROM sprint_slices;',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'SELECT ARRAY[ARRAY[1, 2], ARRAY[3, 4]], cube[1][2][1] FROM grid;',
+            'SELECT rows[1][1], rows[1][2], rows[2][1], rows[2][2] FROM spans;',
+            'SELECT ARRAY[grid[r][1], grid[r][2]], bounds[1:2][1:2] FROM table_a;',
+            'SELECT src[1][2], dst[1][2], src[2][1], dst[2][1] FROM hops;',
+            'SELECT buf[1][lo], buf[2][hi], meta[key][1], out[1][1] FROM cache;',
+            'SELECT ARRAY[segs[1][1], segs[2][2]], masks[1][2] FROM slices;',
+          ]),
+          unseen: Object.freeze([
+            'SELECT spans[1][1], spans[1][2], spans[2][1], spans[2][2] FROM checks;',
+            'SELECT ARRAY[runs[1][1], runs[2][1]], bounds[1][1], bounds[2][2] FROM stats;',
+            'SELECT mat[1][1][2], mat[2][1][1], out[1][2] FROM deep_grid;',
+            'SELECT ARRAY[grid[r][c], vals[1][1]], vals[2][2] FROM matrix_runs;',
+          ]),
+        }),
+      }),
     }),
     arrows_ops: Object.freeze({
-      drill: Object.freeze([
-        'const ok = (a, b) => a >= 0 && b <= 10 && a != b ? a + b : a - b;',
-        'const step = (x) => x > 1 && x < 9 ? x * 2 + 1 : x / 2 - 1;',
-        'fn norm(v: i32) -> i32 { if v >= 0 && v <= 5 { v + 1 } else { v - 1 } }',
-        'const gate = (n, m) => n != 0 && (m >= n || m <= 4) ? n * m : 0;',
-        'const rate = (ok, err) => ok + err > 0 ? err * 100 / (ok + err) : 0;',
-        'const pick = (a, b) => a <= b && b != 0 ? a + 1 : b - 1;',
-      ]),
-      unseen: Object.freeze([
-        'const cmp = (p, q) => p >= q && q != 0 ? p - q : q - p;',
-        'const bound = (x, hi) => x < 0 || x > hi ? hi / 2 : x + 1;',
-        'fn scale(n: f64) -> f64 { if n >= 1.0 && n <= 9.0 { n * 2.0 } else { n } }',
-      ]),
+      typescript: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'const ok = (a, b) => a >= 0 && b <= 10 && a != b ? a + b : a - b;',
+            'const step = (x) => x > 1 && x < 9 ? x * 2 + 1 : x / 2 - 1;',
+            'const norm = (v: number) => v >= 0 && v <= 5 ? v + 1 : v - 1;',
+            'const gate = (n, m) => n != 0 && (m >= n || m <= 4) ? n * m : 0;',
+            'const rate = (ok, err) => ok + err > 0 ? err * 100 / (ok + err) : 0;',
+            'const pick = (a, b) => a <= b && b != 0 ? a + 1 : b - 1;',
+          ]),
+          unseen: Object.freeze([
+            'const cmp = (p, q) => p >= q && q != 0 ? p - q : q - p;',
+            'const bound = (x, hi) => x < 0 || x > hi ? hi / 2 : x + 1;',
+            'const scale = (n: number) => n >= 1 && n <= 9 ? n * 2 : n / 2;',
+            'const drift = (a, b) => a != b && a + b >= 10 ? a - b : b - a;',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'const fold = (a) => (b) => a >= b && b != 0 ? (a - b) * 2 / b : (b - a) + 1;',
+            'const clamp = (v, lo, hi) => v <= lo ? lo : v >= hi ? hi : v + (hi - lo) % 3;',
+            'const pipe = (x) => (y) => x > 0 && y < 10 || x == y ? x * y + 1 : x - y;',
+            'const score = (ok, err) => ok >= err && ok != 0 ? (ok - err) * 100 / (ok + err) : 0;',
+            'const guard = (a, b, c) => a <= b && b <= c || a != c ? a + b - c : c / 2;',
+            'const blend = (p) => (q) => p >= 1 && q <= 9 ? p * 3 + q / 2 : p - q;',
+          ]),
+          unseen: Object.freeze([
+            'const diff = (a) => (b) => a >= b && b != 0 ? (a - b) * 100 / b : (b - a) + 1;',
+            'const limit = (x, lo, hi) => x < lo ? lo + 1 : x > hi ? hi - 1 : x * 2 / 3;',
+            'const check = (p, q, r) => p <= q && q <= r || p != r ? p + q - r : r % 2;',
+            'const calc = (ok) => (err) => ok > 0 && err <= ok ? err * 100 / (ok + err) : 100;',
+          ]),
+        }),
+      }),
+      python: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'def ok(a: int, b: int) -> int: return a + b if a >= 0 and b <= 10 and a != b else a - b',
+            'def step(x: float) -> float: return x * 2 + 1 if x > 1 and x < 9 else x / 2 - 1',
+            'def norm(v: int) -> int: return v + 1 if v >= 0 and v <= 5 else v - 1',
+            'def gate(n: int, m: int) -> int: return n * m if n != 0 and m >= n else m - n',
+            'def rate(ok: int, err: int) -> float: return err * 100 / (ok + err) if ok + err > 0 else 0.0',
+            'def pick(a: int, b: int) -> int: return a + 1 if a <= b and b != 0 else b - 1',
+          ]),
+          unseen: Object.freeze([
+            'def cmp(p: int, q: int) -> int: return p - q if p >= q and q != 0 else q - p',
+            'def bound(x: int, hi: int) -> float: return hi / 2 if x < 0 or x > hi else x + 1',
+            'def scale(n: float) -> float: return n * 2.0 if n >= 1.0 and n <= 9.0 else n / 2.0',
+            'def drift(a: int, b: int) -> int: return a - b if a != b and a + b >= 10 else b - a',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'def fold(a: int, b: int) -> float: return (a - b) * 2 / b if a >= b and b != 0 else (b - a) + 1',
+            'def clamp(v: int, lo: int, hi: int) -> int: return lo if v <= lo else (hi if v >= hi else v + (hi - lo) % 3)',
+            'def score(ok: int, err: int) -> float: return (ok - err) * 100 / (ok + err) if ok >= err and ok != 0 else 0.0',
+            'def guard(a: int, b: int, c: int) -> float: return a + b - c if a <= b and b <= c else c / 2',
+            'def blend(p: float, q: float) -> float: return p * 3 + q / 2 if p >= 1 and q <= 9 else p - q',
+            'def ratio(x: int, y: int) -> int: return x * y + 1 if x > 0 and y < 10 and x != y else x - y',
+          ]),
+          unseen: Object.freeze([
+            'def diff(a: float, b: float) -> float: return (a - b) * 100 / b if a >= b and b != 0 else (b - a) + 1',
+            'def limit(x: int, lo: int, hi: int) -> float: return lo + 1 if x < lo else (hi - 1 if x > hi else x * 2 / 3)',
+            'def check(p: int, q: int, r: int) -> int: return p + q - r if p <= q and q <= r else r % 2',
+            'def calc(ok: int, err: int) -> float: return err * 100 / (ok + err) if ok > 0 and err <= ok else 100.0',
+          ]),
+        }),
+      }),
+      rust: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'fn ok(a: i32, b: i32) -> i32 { if a >= 0 && b <= 10 && a != b { a + b } else { a - b } }',
+            'fn step(x: f64) -> f64 { if x > 1.0 && x < 9.0 { x * 2.0 + 1.0 } else { x / 2.0 - 1.0 } }',
+            'fn norm(v: i32) -> i32 { if v >= 0 && v <= 5 { v + 1 } else { v - 1 } }',
+            'fn gate(n: i32, m: i32) -> i32 { if n != 0 && (m >= n || m <= 4) { n * m } else { 0 } }',
+            'fn rate(ok: f64, err: f64) -> f64 { if ok + err > 0.0 { err * 100.0 / (ok + err) } else { 0.0 } }',
+            'fn pick(a: i32, b: i32) -> i32 { if a <= b && b != 0 { a + 1 } else { b - 1 } }',
+          ]),
+          unseen: Object.freeze([
+            'fn cmp(p: i32, q: i32) -> i32 { if p >= q && q != 0 { p - q } else { q - p } }',
+            'fn bound(x: f64, hi: f64) -> f64 { if x < 0.0 || x > hi { hi / 2.0 } else { x + 1.0 } }',
+            'fn scale(n: f64) -> f64 { if n >= 1.0 && n <= 9.0 { n * 2.0 } else { n / 2.0 } }',
+            'fn drift(a: i32, b: i32) -> i32 { if a != b && a + b >= 10 { a - b } else { b - a } }',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'fn fold(a: f64, b: f64) -> f64 { if a >= b && b != 0.0 { (a - b) * 2.0 / b } else { (b - a) + 1.0 } }',
+            'fn clamp(v: i32, lo: i32, hi: i32) -> i32 { if v <= lo { lo } else if v >= hi { hi } else { v + (hi - lo) % 3 } }',
+            'fn score(ok: f64, err: f64) -> f64 { if ok >= err && ok != 0.0 { (ok - err) * 100.0 / (ok + err) } else { 0.0 } }',
+            'fn guard(a: i32, b: i32, c: i32) -> i32 { if a <= b && b <= c || a != c { a + b - c } else { c / 2 } }',
+            'fn blend(p: f64, q: f64) -> f64 { if p >= 1.0 && q <= 9.0 { p * 3.0 + q / 2.0 } else { p - q } }',
+            'fn ratio(x: i32, y: i32) -> i32 { if x > 0 && y < 10 || x == y { x * y + 1 } else { x - y } }',
+          ]),
+          unseen: Object.freeze([
+            'fn diff(a: f64, b: f64) -> f64 { if a >= b && b != 0.0 { (a - b) * 100.0 / b } else { (b - a) + 1.0 } }',
+            'fn limit(x: f64, lo: f64, hi: f64) -> f64 { if x < lo { lo + 1.0 } else if x > hi { hi - 1.0 } else { x * 2.0 / 3.0 } }',
+            'fn check(p: i32, q: i32, r: i32) -> i32 { if p <= q && q <= r || p != r { p + q - r } else { r % 2 } }',
+            'fn calc(ok: f64, err: f64) -> f64 { if ok > 0.0 && err <= ok { err * 100.0 / (ok + err) } else { 100.0 } }',
+          ]),
+        }),
+      }),
+      sql: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'SELECT payload->\'meta\'->>\'tag\', wpm + 1 FROM runs WHERE wpm >= 60 AND err <= 2 AND id != 0;',
+            'SELECT (ok_cnt * 100 / total) AS pct FROM stats WHERE total > 0 AND err <= ok_cnt;',
+            'SELECT data->\'bio\'->>\'state\', bpm - base FROM metrics WHERE bpm >= base + 4;',
+            'SELECT a + b - c AS net FROM calc WHERE a >= 0 AND b <= 10 AND a != b;',
+            'SELECT cfg->\'cam\'->>\'fps\' FROM runs WHERE fps >= 24 AND fps <= 30 AND dropped != 1;',
+            'SELECT (end_sec - start_sec) * 2 AS span FROM holds WHERE dur >= 4 AND dur <= 12;',
+          ]),
+          unseen: Object.freeze([
+            'SELECT payload->\'check\'->>\'rate\', next_v - prev_v FROM runs WHERE next_v <= prev_v AND id != 0;',
+            'SELECT (err * 100 / (ok + err)) AS pct FROM checks WHERE ok >= 1 AND err <= 8 AND ok != err;',
+            'SELECT meta->\'bio\'->>\'hold\', bpm - base FROM sprints WHERE dur >= 4 AND bpm <= base + 12;',
+            'SELECT a * 2 + b / 2 AS score FROM rows WHERE a >= b AND b != 0 AND a <= 90;',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'SELECT doc->\'run\'->\'stats\'->>\'wpm\', (a - b) * 100 / b FROM runs WHERE a >= b AND b != 0;',
+            'SELECT (ok - err) * 100 / (ok + err) FROM checks WHERE ok >= err AND ok != 0 AND err <= 5;',
+            'SELECT meta->\'bio\'->\'breath\'->>\'cue\', dur + 1 FROM holds WHERE dur >= 4 AND dur <= 8 AND ok != 0;',
+            'SELECT x * 2 + y / 3 - z % 2 FROM ticks WHERE x > 0 AND y < 10 AND x != y;',
+            'SELECT cfg->\'io\'->\'cam\'->>\'fps\', sent - drop_cnt FROM logs WHERE sent >= 100 AND drop_cnt <= 5;',
+            'SELECT (hi - lo) / 2 + lo FROM spans WHERE lo >= 0 AND hi <= 60 AND hi != lo;',
+          ]),
+          unseen: Object.freeze([
+            'SELECT doc->\'check\'->\'last\'->>\'pct\', (a - b) * 100 / b FROM runs WHERE a >= b AND b != 0;',
+            'SELECT (err * 100 / (ok + err)) AS pct, ok - err FROM checks WHERE ok > 0 AND err <= ok AND id != 0;',
+            'SELECT meta->\'bio\'->\'pulse\'->>\'base\', bpm - base FROM logs WHERE bpm >= base + 2 AND bpm <= base + 12;',
+            'SELECT p + q - r * 2 / 3 FROM rows WHERE p <= q AND q <= r AND p != r;',
+          ]),
+        }),
+      }),
     }),
     colons_semicolons: Object.freeze({
-      drill: Object.freeze([
-        'const cfg: { host: string; port: number; tls: boolean } = init();',
-        'let a: number = 1; let b: number = 2; let c: number = 3;',
-        'type Row = { id: number; key: string; rate: number; ok: boolean };',
-        'const map: Record<string, number> = { min: 1, max: 9 }; return map;',
-        'let lo: number = 0; let hi: number = 8; const step: number = 2;',
-        'interface Span { start: number; end: number; lines: number; };',
-      ]),
-      unseen: Object.freeze([
-        'type Stat = { opp: number; err: number; pct: number; tag: string };',
-        'let x: number = 4; let y: number = 6; const sum: number = x + y;',
-        'const opts: { dry: boolean; mode: string; cap: number } = cfg;',
-      ]),
+      typescript: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'const cfg: { host: string; port: number; tls: boolean } = init();',
+            'let a: number = 1; let b: number = 2; let c: number = 3;',
+            'type Row = { id: number; key: string; rate: number; ok: boolean };',
+            'const map: Record<string, number> = { min: 1, max: 9 }; return map;',
+            'let lo: number = 0; let hi: number = 8; const step: number = 2;',
+            'interface Span { start: number; end: number; lines: number; };',
+          ]),
+          unseen: Object.freeze([
+            'type Stat = { opp: number; err: number; pct: number; tag: string };',
+            'let x: number = 4; let y: number = 6; const sum: number = x + y;',
+            'const opts: { dry: boolean; mode: string; cap: number } = cfg;',
+            'interface Cue { sec: number; kind: string; cleared: boolean; };',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'type Meta = { cam: { fps: number; cap: number }; bio: { base: number; hold: number } };',
+            'let lo: number = 0; let mid: number = 4; let hi: number = 8; return hi - lo;',
+            'interface Run { id: number; mode: string; stats: { wpm: number; acc: number }; };',
+            'const spec: { io: { host: string; port: number }; ui: { theme: string } } = cfg;',
+            'let a: string = "ts"; let b: string = "py"; let c: string = "rs"; return a;',
+            'type Check = { cat: string; opp: number; err: number; pct: number; idx: number };',
+          ]),
+          unseen: Object.freeze([
+            'type Proof = { same: number; check: number; runs: number; cursor: number };',
+            'let s: number = 1; let e: number = 9; let d: number = e - s; return d;',
+            'interface Hold { start: number; end: number; dur: number; clear: string; };',
+            'const plan: { lang: string; depth: string; step: number; cap: number } = cfg;',
+          ]),
+        }),
+      }),
+      python: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'def step(vals: list[int], lo: int, hi: int) -> list[int]: return vals[lo:hi]',
+            'cfg: dict[str, int] = {"min": 1, "max": 9, "cap": 6, "step": 2}',
+            'def pick(row: dict[str, str], key: str) -> str: return row[key]',
+            'lo: int = 0; hi: int = 8; step: int = 2; out: list[int] = nums[lo:hi:step]',
+            'def rate(ok: int, err: int, base: int) -> dict[str, int]: return {"ok": ok, "err": err}',
+            'meta: dict[str, str] = {"lang": "py", "mode": "code", "state": "calm"}',
+          ]),
+          unseen: Object.freeze([
+            'stat: dict[str, int] = {"opp": 8, "err": 1, "pct": 12, "run": 2}',
+            'x: int = 4; y: int = 6; total: int = x + y; out: dict[str, int] = {"sum": total}',
+            'def check(lo: int, hi: int, vals: list[int]) -> list[int]: return vals[lo:hi]',
+            'cue: dict[str, int] = {"sec": 6, "fps": 30, "cap": 300, "warm": 30}',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'def slice_run(rows: list[int], lo: int, hi: int, step: int) -> dict[str, list[int]]: return {"s": rows[lo:hi:step]}',
+            'meta: dict[str, dict[str, int]] = {"cam": {"fps": 30, "cap": 300}, "bio": {"hold": 6}}',
+            'a: int = 1; b: int = 2; c: int = 3; res: dict[str, int] = {"a": a, "b": b, "c": c}',
+            'def score(ok: int, err: int, cap: int) -> dict[str, int]: return {"ok": ok, "err": err, "cap": cap}',
+            'spec: dict[str, str] = {"lang": "py", "depth": "deep", "mode": "code", "tag": "ram"}',
+            'lo: int = 0; mid: int = 4; hi: int = 8; seg: list[int] = buf[lo:mid] + buf[mid:hi]',
+          ]),
+          unseen: Object.freeze([
+            'proof: dict[str, int] = {"same": 0, "check": 1, "runs": 3, "cursor": 2}',
+            's: int = 1; e: int = 9; d: int = e - s; span: dict[str, int] = {"s": s, "e": e, "d": d}',
+            'def hold(start: int, end: int, cap: int) -> dict[str, int]: return {"s": start, "e": end, "c": cap}',
+            'plan: dict[str, str] = {"lang": "py", "depth": "deep", "cat": "colons", "ok": "yes"}',
+          ]),
+        }),
+      }),
+      rust: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'let lo: usize = 0; let hi: usize = 8; let step: usize = 2;',
+            'struct Row { id: u32, key: &str, rate: f64, ok: bool }',
+            'let a: i32 = 1; let b: i32 = 2; let c: i32 = 3; return a + b + c;',
+            'fn span(start: f64, end: f64, cap: f64) -> f64 { end - start }',
+            'let cfg = Cfg { host: "local", port: 4317, tls: false }; return cfg;',
+            'let out: Vec<u32> = Vec::with_capacity(8); let n: usize = out.len();',
+          ]),
+          unseen: Object.freeze([
+            'struct Stat { opp: u32, err: u32, pct: f64, run: u32 }',
+            'let x: i32 = 4; let y: i32 = 6; let sum: i32 = x + y;',
+            'let cue = Cue { sec: 6, fps: 30, cap: 300, ok: true }; return cue;',
+            'fn check(lo: usize, hi: usize, cap: usize) -> usize { let d: usize = hi - lo; d.min(cap) }',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'let lo: usize = 0; let mid: usize = 4; let hi: usize = 8; let d: usize = hi - lo;',
+            'struct Meta { fps: u32, cap: u32, base: f64, hold: f64 }',
+            'let map: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();',
+            'let rec = Run { id: 1, wpm: 72, acc: 98, err: 0 }; let n: u32 = rec.id;',
+            'let a: u8 = 1; let b: u8 = 2; let c: u8 = 3; let s: u8 = a + b + c;',
+            'fn pack(lang: &str, depth: &str, step: u32, cap: u32) -> u32 { step }',
+          ]),
+          unseen: Object.freeze([
+            'struct Proof { same: u32, check: u32, runs: u32, cursor: u32 }',
+            'let s: i32 = 1; let e: i32 = 9; let d: i32 = e - s; return d;',
+            'let out: Option<u32> = Option::Some(4); let fallback: u32 = 0;',
+            'let hold = Hold { start: 20, end: 26, dur: 6, clear: "exhale" };',
+          ]),
+        }),
+      }),
+      sql: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'SELECT wpm::int, acc::numeric, dur::float FROM runs; SELECT 1::int;',
+            'SET work_mem = \'8MB\'; SELECT id::text, rate::numeric FROM stats;',
+            'SELECT now()::date, start_sec::numeric, end_sec::numeric FROM holds;',
+            'SELECT typos::int, opps::int FROM checks; SELECT count(*)::int FROM runs;',
+            'SELECT mode::text, lang::text, depth::text FROM drills; SELECT 0::int;',
+            'SELECT base_bpm::numeric, peak_bpm::numeric FROM bio; SELECT 6::int;',
+          ]),
+          unseen: Object.freeze([
+            'SELECT opp::int, err::int, pct::numeric FROM checks; SELECT 1::int;',
+            'SELECT x::int, y::int, (x + y)::int FROM pairs; SELECT 0::int;',
+            'SELECT sec::int, fps::numeric, cap::int FROM cam; SELECT 30::int;',
+            'SELECT start_sec::numeric, end_sec::numeric FROM holds; SELECT dur::int;',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'SELECT id::int, wpm::numeric, acc::numeric, err::int FROM runs; SELECT 1::int;',
+            'SET lock_timeout = \'2s\'; SET statement_timeout = \'5s\'; SELECT now()::date;',
+            'SELECT lo::int, mid::int, hi::int, (hi - lo)::int FROM spans; SELECT 0::int;',
+            'SELECT cat::text, opp::int, err::int, pct::numeric FROM stats; SELECT 4::int;',
+            'SELECT base::numeric, peak::numeric, hold::int FROM bio; SELECT 6::int;',
+            'SELECT lang::text, depth::text, step::int, cap::int FROM drills;',
+          ]),
+          unseen: Object.freeze([
+            'SELECT same::int, check_err::int, runs::int, cursor::int FROM proof;',
+            'SELECT s::int, e::int, (e - s)::int FROM spans; SELECT d::numeric FROM logs;',
+            'SELECT start_sec::numeric, end_sec::numeric, dur::int FROM holds; SELECT 1::int;',
+            'SELECT lang::text, depth::text, cat::text, ok::boolean FROM checks;',
+          ]),
+        }),
+      }),
     }),
     quotes: Object.freeze({
-      drill: Object.freeze([
-        'const msg = "ok"; const tag = \'code\'; const out = `${tag}:${msg}`;',
-        'const keys = ["alpha", "beta", \'gamma\', \'delta\'];',
-        'const sql = "SELECT \'id\', \'rate\' FROM \'runs\'"; const sep = ",";',
-        'const map = { "a": \'one\', "b": \'two\', "c": \'three\' };',
-        'const note = `mode=\'${m}\' state="${s}"`; const end = "done";',
-        'const env = [\'dev\', \'qa\', "prod"]; const lbl = "ready";',
-      ]),
-      unseen: Object.freeze([
-        'const log = ["start", \'mid\', "end"]; const fmt = `${log[0]}:${log[2]}`;',
-        'const cfg = { \'host\': "local", \'mode\': "offline" };',
-        'const pair = [\'open\', "close", \'check\']; const ok = "yes";',
-      ]),
+      typescript: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'const msg = "ok"; const tag = \'code\'; const out = `${tag}:${msg}`;',
+            'const keys = ["alpha", "beta", \'gamma\', \'delta\'];',
+            'const sql = "SELECT \'id\', \'rate\' FROM \'runs\'"; const sep = ",";',
+            'const map = { "a": \'one\', "b": \'two\', "c": \'three\' };',
+            'const note = `mode=\'${m}\' state="${s}"`; const end = "done";',
+            'const env = [\'dev\', \'qa\', "prod"]; const lbl = "ready";',
+          ]),
+          unseen: Object.freeze([
+            'const log = ["start", \'mid\', "end"]; const fmt = `${log[0]}:${log[2]}`;',
+            'const cfg = { \'host\': "local", \'mode\': "offline" };',
+            'const pair = [\'open\', "close", \'check\']; const ok = "yes";',
+            'const row = { "lang": \'ts\', "depth": \'std\', "tag": `v1` };',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'const msg = `lang="${lang}" mode=\'${mode}\' tag="${tag}"`; const ok = \'yes\';',
+            'const list = ["ts", \'py\', "rs", \'sql\', `diff`, "ram"];',
+            'const rec = { "a": \'1\', "b": \'2\', "c": `3`, \'d\': "4" };',
+            'const q = "WHERE mode=\'code\' AND tag=\'ram\'"; const alt = `id="${id}"`;',
+            'const labels = [\'calm\', "hold", \'exhale\', "clear", `done`];',
+            'const hdr = `key="${k}" val=\'${v}\'`; const sep = ":"; const end = \'ok\';',
+          ]),
+          unseen: Object.freeze([
+            'const snap = { "state": \'calm\', "cue": \'exhale\', "src": `local` };',
+            'const cols = [\'same\', "check", \'multi\', "ram", `v1`];',
+            'const line = `mode="${m}" lang=\'${l}\'`; const status = "ready";',
+            'const map = { \'ts\': "code", \'py\': "code", \'sql\': "query" };',
+          ]),
+        }),
+      }),
+      python: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'msg = "ok"; tag = \'code\'; out = f"{tag}:{msg}"',
+            'keys = ["alpha", "beta", \'gamma\', \'delta\']',
+            'query = "SELECT \'id\', \'rate\' FROM runs"; sep = ","',
+            'mapping = {"a": \'one\', "b": \'two\', "c": \'three\'}',
+            'note = f"mode=\'{m}\' state=\'{s}\'"; end = "done"',
+            'envs = [\'dev\', \'qa\', "prod"]; label = "ready"',
+          ]),
+          unseen: Object.freeze([
+            'log = ["start", \'mid\', "end"]; fmt = f"{log[0]}:{log[2]}"',
+            'cfg = {\'host\': "local", \'mode\': "offline"}',
+            'pair = [\'open\', "close", \'check\']; ok = "yes"',
+            'row = {"lang": \'py\', "depth": \'std\', "tag": "v1"}',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'tags = ["ts", \'py\', "rs", \'sql\', "diff", \'ram\']',
+            'rec = {"a": \'1\', "b": \'2\', "c": "3", \'d\': "4"}',
+            'labels = [\'calm\', "hold", \'exhale\', "clear", "done"]',
+            'q = "WHERE mode=\'code\' AND tag=\'ram\'"; alt = \'id="1"\'',
+            'hdr = f"key=\'{k}\' val=\'{v}\'"; sep = ":"; end = \'ok\'',
+            'cfg = {"io": \'local\', "cam": "off", "ram": \'only\'}',
+          ]),
+          unseen: Object.freeze([
+            'snap = {"state": \'calm\', "cue": \'exhale\', "src": "local"}',
+            'cols = [\'same\', "check", \'multi\', "ram", \'v1\']',
+            'line = f"mode=\'{m}\' lang=\'{l}\'"; status = "ready"',
+            'langs = {\'ts\': "code", \'py\': "code", \'sql\': "query"}',
+          ]),
+        }),
+      }),
+      rust: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'let msg = "ok"; let tag = "code"; let ch = \'a\'; let sep = \':\';',
+            'let keys = ["alpha", "beta", "gamma", "delta"];',
+            'let pair = ("open", "close"); let l = \'(\'; let r = \')\';',
+            'let env = ["dev", "qa", "prod"]; let lbl = "ready";',
+            'let marks = [\'a\', \'b\', \'c\', \'d\']; let end = "done";',
+            'let row = ("local", "offline", "ram", "ok");',
+          ]),
+          unseen: Object.freeze([
+            'let log = ["start", "mid", "end"]; let sep = \':\';',
+            'let cfg = ("host", "local", "mode", "offline");',
+            'let pair = ["open", "close", "check"]; let ok = "yes";',
+            'let row = ("rust", "std", \'r\', "v1");',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'let tags = ["ts", "py", "rs", "sql", "diff", "ram"];',
+            'let chars = [\'(\', \')\', \'{\', \'}\', \'[\', \']\'];',
+            'let labels = ["calm", "hold", "exhale", "clear", "done"];',
+            'let rec = (("a", "1"), ("b", "2"), ("c", "3"));',
+            'let hdr = ("key", "val", \':\', \';\', "ok");',
+            'let cfg = ("io", "local", "cam", "off", "ram");',
+          ]),
+          unseen: Object.freeze([
+            'let snap = ("state", "calm", "cue", "exhale", "local");',
+            'let cols = ["same", "check", "multi", "ram", "v1"];',
+            'let line = ("mode", "code", \'=\', "ready");',
+            'let langs = [("ts", "code"), ("py", "code"), ("sql", "query")];',
+          ]),
+        }),
+      }),
+      sql: Object.freeze({
+        standard: Object.freeze({
+          drill: Object.freeze([
+            'SELECT \'ok\' AS msg, "tag", \'code\' AS mode FROM "runs";',
+            'SELECT * FROM "sprints" WHERE mode IN (\'alpha\', \'beta\', \'gamma\');',
+            'SELECT \'id\', \'rate\', \'pct\' FROM "checks" WHERE tag = \'ram\';',
+            'SELECT "a", \'one\', "b", \'two\' FROM "pairs";',
+            'SELECT \'dev\', \'qa\', \'prod\' AS env, "lbl" FROM "cfg";',
+            'SELECT "host", \'local\', "mode", \'offline\' FROM "studio";',
+          ]),
+          unseen: Object.freeze([
+            'SELECT \'start\', \'mid\', \'end\' FROM "logs" WHERE ok = \'yes\';',
+            'SELECT "host", \'local\', "mode", \'offline\' FROM "cfg";',
+            'SELECT \'open\', \'close\', \'check\' FROM "spans" WHERE tag = \'ok\';',
+            'SELECT "lang", \'sql\', "depth", \'std\' FROM "drills";',
+          ]),
+        }),
+        deep: Object.freeze({
+          drill: Object.freeze([
+            'SELECT \'ts\', \'py\', \'rs\', \'sql\', \'diff\' FROM "langs" WHERE "ok" = \'y\';',
+            'SELECT "a", \'1\', "b", \'2\', "c", \'3\' FROM "records";',
+            'SELECT \'calm\', \'hold\', \'exhale\', \'clear\' FROM "cues" WHERE "src" = \'cam\';',
+            'SELECT "key", \'val\', "tag", \'ram\' FROM "meta" WHERE "mode" = \'code\';',
+            'SELECT \'same\', \'check\', \'multi\', \'ram\' FROM "proof" WHERE "v" = \'1\';',
+            'SELECT "io", \'local\', "cam", \'off\', "ram", \'only\' FROM "opts";',
+          ]),
+          unseen: Object.freeze([
+            'SELECT "state", \'calm\', "cue", \'exhale\', "src", \'local\' FROM "snap";',
+            'SELECT \'same\', \'check\', \'multi\', \'ram\', \'v1\' FROM "cols";',
+            'SELECT "mode", \'code\', "lang", \'sql\', "status", \'ready\' FROM "runs";',
+            'SELECT \'ts\', \'code\', \'py\', \'code\', \'sql\', \'query\' FROM "map";',
+          ]),
+        }),
+      }),
     }),
   });
+
+  function createEmptyProgression() {
+    return { checkRuns: {}, nextCheckIndex: {} };
+  }
+
+  function getDrillSlotKey(category, language = 'typescript', depth = 'standard') {
+    const cat = SYNTAX_CATEGORY_SET.has(category) ? category : 'parentheses';
+    const lang = PATTERN_LANGUAGE_SET.has(language) ? language : 'typescript';
+    const dep = PATTERN_DEPTH_SET.has(depth) ? depth : 'standard';
+    return `${cat}:${lang}:${dep}`;
+  }
+
+  function isAllowedProgressionCursorKey(key) {
+    if (typeof key !== 'string' || !key) return false;
+    if (SYNTAX_CATEGORY_SET.has(key)) return true;
+    const parts = key.split(':');
+    if (parts.length === 2) {
+      return SYNTAX_CATEGORY_SET.has(parts[0]) && PATTERN_LANGUAGE_SET.has(parts[1]);
+    }
+    if (parts.length === 3) {
+      return (
+        SYNTAX_CATEGORY_SET.has(parts[0]) &&
+        PATTERN_LANGUAGE_SET.has(parts[1]) &&
+        PATTERN_DEPTH_SET.has(parts[2])
+      );
+    }
+    return false;
+  }
+
+  function cloneProgression(progression) {
+    const out = createEmptyProgression();
+    if (!progression || typeof progression !== 'object') return out;
+    if (progression.checkRuns && typeof progression.checkRuns === 'object') {
+      for (const key of SYNTAX_CATEGORY_KEYS) {
+        const list = progression.checkRuns[key];
+        if (!Array.isArray(list) || list.length === 0) continue;
+        const cleanList = [];
+        for (const item of list.slice(-MAX_PROGRESSION_RUNS)) {
+          if (!item || typeof item !== 'object') continue;
+          const opp = Number.isSafeInteger(item.opportunities) && item.opportunities >= 1 ? item.opportunities : 0;
+          if (opp < 1) continue;
+          const typ = Number.isSafeInteger(item.typos) && item.typos >= 0 ? Math.min(opp, item.typos) : 0;
+          cleanList.push({
+            typos: typ,
+            opportunities: opp,
+            errorRatePct: +((typ / opp) * 100).toFixed(1),
+          });
+        }
+        if (cleanList.length > 0) out.checkRuns[key] = cleanList;
+      }
+    }
+    if (progression.nextCheckIndex && typeof progression.nextCheckIndex === 'object') {
+      for (const [k, v] of Object.entries(progression.nextCheckIndex)) {
+        if (!isAllowedProgressionCursorKey(k)) continue;
+        if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= 999) {
+          out.nextCheckIndex[k] = v;
+        }
+      }
+    }
+    return out;
+  }
+
+  function hasAnyProgression(progression) {
+    if (!progression || typeof progression !== 'object') return false;
+    const hasRuns = Boolean(
+      progression.checkRuns &&
+        Object.values(progression.checkRuns).some((arr) => Array.isArray(arr) && arr.length > 0)
+    );
+    const hasCursors = Boolean(
+      progression.nextCheckIndex &&
+        Object.values(progression.nextCheckIndex).some((v) => typeof v === 'number' && v > 0)
+    );
+    return hasRuns || hasCursors;
+  }
+
+  function formatPatternShortfall(evalRes) {
+    if (!evalRes || !Array.isArray(evalRes.categories)) {
+      return `Need >=${MIN_RECOMMEND_OPPORTUNITIES} opportunities & >=${MIN_RECOMMEND_TYPOS} typos in a category to unlock drills`;
+    }
+    const nonZero = evalRes.categories
+      .filter((c) => c.opportunities > 0 || c.typos > 0)
+      .sort((a, b) => {
+        if (b.typos !== a.typos) return b.typos - a.typos;
+        return b.opportunities - a.opportunities;
+      });
+    if (nonZero.length === 0) {
+      return `Need >=${MIN_RECOMMEND_OPPORTUNITIES} opportunities & >=${MIN_RECOMMEND_TYPOS} typos in a category to unlock drills`;
+    }
+    const best = nonZero[0];
+    const needOpps = Math.max(0, MIN_RECOMMEND_OPPORTUNITIES - best.opportunities);
+    const needTypos = Math.max(0, MIN_RECOMMEND_TYPOS - best.typos);
+    if (needOpps > 0 && needTypos > 0) {
+      return `Need +${needOpps} more ${needOpps === 1 ? 'opportunity' : 'opportunities'} & +${needTypos} more ${needTypos === 1 ? 'typo' : 'typos'} in a category to unlock drills`;
+    }
+    if (needOpps > 0) {
+      return `Need +${needOpps} more ${needOpps === 1 ? 'opportunity' : 'opportunities'} in a category to unlock drills`;
+    }
+    return `Need +${needTypos} more ${needTypos === 1 ? 'typo' : 'typos'} in a category to unlock drills`;
+  }
 
   function createEmptyPatternProfile() {
     const categories = {};
@@ -1904,44 +2962,107 @@
 
   function generateSyntaxDrillPack(category, options = {}) {
     if (!SYNTAX_CATEGORY_SET.has(category)) return null;
-    const bank = SYNTAX_DRILL_BANK[category];
+    const language =
+      options && typeof options.language === 'string' && PATTERN_LANGUAGE_SET.has(options.language)
+        ? options.language
+        : 'typescript';
+    const depth =
+      options && typeof options.depth === 'string' && PATTERN_DEPTH_SET.has(options.depth)
+        ? options.depth
+        : 'standard';
+    const langBank = MULTI_LANG_DRILL_BANK[category][language];
+    const bank = langBank[depth];
     const meta = SYNTAX_CATEGORY_META[category];
     const rawExcludes = options && options.excludeTexts ? options.excludeTexts : [];
     const excludeSet = new Set();
     for (const item of rawExcludes) {
       if (typeof item === 'string' && item.trim()) excludeSet.add(item.trim());
     }
-    const seed = typeof options.seed === 'number' && Number.isFinite(options.seed) ? Math.abs(Math.floor(options.seed)) : 0;
+    const seed =
+      typeof options.seed === 'number' && Number.isFinite(options.seed)
+        ? Math.abs(Math.floor(options.seed))
+        : 0;
+    const explicitCheckIndex =
+      typeof options.checkIndex === 'number' && Number.isFinite(options.checkIndex) && options.checkIndex >= 0
+        ? Math.floor(options.checkIndex)
+        : null;
 
-    const rotate = (list) => {
+    const drillList = Array.from(bank.drill);
+    const unseenList = Array.from(bank.unseen);
+
+    const rotate = (list, startOffset) => {
       if (!list.length) return [];
-      const offset = seed % list.length;
+      const offset = ((startOffset % list.length) + list.length) % list.length;
       return [...list.slice(offset), ...list.slice(0, offset)];
     };
 
-    const drillCandidates = rotate(bank.drill).filter((line) => !excludeSet.has(line.trim()));
-    const drillLines = (drillCandidates.length >= 3 ? drillCandidates : rotate(bank.drill)).slice(0, 3);
+    const drillOffset = explicitCheckIndex !== null ? explicitCheckIndex * 3 : seed;
+    const rotatedDrills = rotate(drillList, drillOffset);
+    const drillCandidates = rotatedDrills.filter((line) => !excludeSet.has(line.trim()));
+    const drillLines = (drillCandidates.length >= 3 ? drillCandidates : rotatedDrills).slice(0, 3);
     const drillSet = new Set(drillLines.map((l) => l.trim()));
 
-    const unseenCandidates = rotate(bank.unseen).filter(
+    const checkOffset = explicitCheckIndex !== null ? explicitCheckIndex : seed;
+    const rotatedUnseen = rotate(unseenList, checkOffset);
+    const unseenCandidates = rotatedUnseen.filter(
       (line) => !excludeSet.has(line.trim()) && !drillSet.has(line.trim())
     );
-    const verificationLine = unseenCandidates[0] || rotate(bank.unseen).find((l) => !drillSet.has(l.trim())) || bank.unseen[0];
+    const verificationLine =
+      unseenCandidates[0] ||
+      rotatedUnseen.find((l) => !drillSet.has(l.trim())) ||
+      unseenList[checkOffset % unseenList.length];
     const verificationOpportunities = analyzeRunSyntaxStats(verificationLine).categories[category].opportunities;
 
     return {
       category,
+      language,
+      languageLabel: PATTERN_LANGUAGE_LABELS[language],
+      depth,
       label: meta.label,
       symbols: meta.symbols,
       drillLines,
       verificationLine,
       verificationOpportunities,
+      checkIndexUsed: checkOffset,
     };
   }
 
   function compareVerificationAgainstBaseline(category, baselineCategoryStats, verificationRunStats, completionInfo = null) {
     if (!SYNTAX_CATEGORY_SET.has(category)) return null;
     const meta = SYNTAX_CATEGORY_META[category];
+
+    const baseOpp = Math.max(0, Number(baselineCategoryStats && baselineCategoryStats.opportunities) || 0);
+    const baseTyp = Math.max(0, Math.min(baseOpp, Number(baselineCategoryStats && baselineCategoryStats.typos) || 0));
+    const verOpp = Math.max(0, Number(verificationRunStats && verificationRunStats.opportunities) || 0);
+    const verTyp = Math.max(0, Math.min(verOpp, Number(verificationRunStats && verificationRunStats.typos) || 0));
+
+    if (
+      completionInfo &&
+      (completionInfo.speedWithheld === true || completionInfo.multiCharDetected === true)
+    ) {
+      return {
+        comparable: false,
+        status: 'multi_char_withheld',
+        category,
+        label: meta.label,
+        outcome: 'withheld',
+        outcomeLabel: 'Check withheld',
+        speedWithheld: true,
+        baseline: {
+          opportunities: baseOpp,
+          typos: baseTyp,
+          errorRatePct: baseOpp > 0 ? +((baseTyp / baseOpp) * 100).toFixed(1) : 0,
+        },
+        verification: {
+          opportunities: verOpp,
+          typos: verTyp,
+          errorRatePct: verOpp > 0 ? +((verTyp / verOpp) * 100).toFixed(1) : 0,
+        },
+        deltaPct: null,
+        summaryText: 'Check withheld: multi-char input detected — type single keystrokes to verify',
+      };
+    }
+
     if (completionInfo && completionInfo.valid === false) {
       return {
         comparable: false,
@@ -1959,10 +3080,28 @@
       };
     }
 
-    const baseOpp = Math.max(0, Number(baselineCategoryStats && baselineCategoryStats.opportunities) || 0);
-    const baseTyp = Math.max(0, Math.min(baseOpp, Number(baselineCategoryStats && baselineCategoryStats.typos) || 0));
-    const verOpp = Math.max(0, Number(verificationRunStats && verificationRunStats.opportunities) || 0);
-    const verTyp = Math.max(0, Math.min(verOpp, Number(verificationRunStats && verificationRunStats.typos) || 0));
+    if (completionInfo && completionInfo.repeatedLine === true) {
+      return {
+        comparable: false,
+        status: 'repeated_line',
+        category,
+        label: meta.label,
+        outcome: 'withheld',
+        outcomeLabel: 'Repeated line',
+        baseline: {
+          opportunities: baseOpp,
+          typos: baseTyp,
+          errorRatePct: baseOpp > 0 ? +((baseTyp / baseOpp) * 100).toFixed(1) : 0,
+        },
+        verification: {
+          opportunities: verOpp,
+          typos: verTyp,
+          errorRatePct: verOpp > 0 ? +((verTyp / verOpp) * 100).toFixed(1) : 0,
+        },
+        deltaPct: null,
+        summaryText: 'Check withheld: repeated line — run a fresh separate check line to compare.',
+      };
+    }
 
     if (
       baseOpp < MIN_RECOMMEND_OPPORTUNITIES ||
@@ -2016,11 +3155,11 @@
         errorRatePct: verPct,
       },
       deltaPct,
-      summaryText: `${meta.label}: ${basePct.toFixed(1)}% (${baseTyp}/${baseOpp}) → ${verPct.toFixed(1)}% (${verTyp}/${verOpp}) · ${deltaSign}${deltaPct.toFixed(1)} pts · ${outcomeLabel}`,
+      summaryText: `This check line (${meta.label}): ${verTyp}/${verOpp} (${verPct.toFixed(1)}%) vs Baseline ${baseTyp}/${baseOpp} (${basePct.toFixed(1)}%) · ${deltaSign}${deltaPct.toFixed(1)} pts · ${outcomeLabel}`,
     };
   }
 
-  function buildPatternExportPayload(profile) {
+  function buildPatternExportPayload(profile, progression = null) {
     const clean = clonePatternProfile(profile);
     const categories = {};
     for (const key of SYNTAX_CATEGORY_KEYS) {
@@ -2028,10 +3167,15 @@
       const typ = Math.min(opp, clean.categories[key].typos);
       categories[key] = { opportunities: opp, typos: typ };
     }
-    return {
+    const payload = {
       schemaVersion: PATTERN_SCHEMA_VERSION,
       categories,
     };
+    const cleanProg = progression ? cloneProgression(progression) : null;
+    if (cleanProg && hasAnyProgression(cleanProg)) {
+      payload.progression = cleanProg;
+    }
+    return payload;
   }
 
   function isPlainObject(val) {
@@ -2059,10 +3203,10 @@
     }
 
     const topKeys = Object.keys(parsed);
-    const allowedTop = new Set(['schemaVersion', 'categories']);
+    const allowedTop = new Set(['schemaVersion', 'categories', 'progression']);
     for (const k of topKeys) {
       if (!allowedTop.has(k)) {
-        return { ok: false, error: `Rejected unknown top-level field "${k}". Only schemaVersion and categories are allowed.` };
+        return { ok: false, error: `Rejected unknown top-level field "${k}". Only schemaVersion, categories, and optional progression are allowed.` };
       }
     }
     if (!Object.prototype.hasOwnProperty.call(parsed, 'schemaVersion') || !Object.prototype.hasOwnProperty.call(parsed, 'categories')) {
@@ -2115,7 +3259,91 @@
       normalized.categories[catKey] = { opportunities: opp, typos: typ };
     }
 
-    return { ok: true, profile: normalized };
+    // Optional additive Schema v1.1-compatible progression (strictly counts & cursors only)
+    const normalizedProgression = createEmptyProgression();
+    if (Object.prototype.hasOwnProperty.call(parsed, 'progression')) {
+      const prog = parsed.progression;
+      if (!isPlainObject(prog)) {
+        return { ok: false, error: '"progression" must be a plain object.' };
+      }
+      const allowedProgKeys = new Set(['checkRuns', 'nextCheckIndex']);
+      for (const pk of Object.keys(prog)) {
+        if (!allowedProgKeys.has(pk)) {
+          return { ok: false, error: `Rejected unknown field "${pk}" inside progression.` };
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(prog, 'checkRuns')) {
+        if (!isPlainObject(prog.checkRuns)) {
+          return { ok: false, error: '"progression.checkRuns" must be a plain object.' };
+        }
+        const allowedRunKeys = new Set(['typos', 'opportunities', 'errorRatePct']);
+        for (const [ck, list] of Object.entries(prog.checkRuns)) {
+          if (!SYNTAX_CATEGORY_SET.has(ck)) {
+            return { ok: false, error: `Rejected unknown category "${ck}" inside progression.checkRuns.` };
+          }
+          if (!Array.isArray(list) || list.length > MAX_PROGRESSION_RUNS) {
+            return { ok: false, error: `progression.checkRuns.${ck} must be an array of at most ${MAX_PROGRESSION_RUNS} runs.` };
+          }
+          const cleanRuns = [];
+          for (const run of list) {
+            if (!isPlainObject(run)) {
+              return { ok: false, error: `Each entry in progression.checkRuns.${ck} must be a plain object.` };
+            }
+            for (const rk of Object.keys(run)) {
+              if (!allowedRunKeys.has(rk)) {
+                return { ok: false, error: `Rejected unknown field "${rk}" inside progression.checkRuns.${ck}.` };
+              }
+            }
+            if (
+              typeof run.opportunities !== 'number' ||
+              !Number.isSafeInteger(run.opportunities) ||
+              run.opportunities < 1
+            ) {
+              return { ok: false, error: `progression.checkRuns.${ck} opportunities must be a positive integer.` };
+            }
+            if (
+              typeof run.typos !== 'number' ||
+              !Number.isSafeInteger(run.typos) ||
+              run.typos < 0 ||
+              run.typos > run.opportunities
+            ) {
+              return { ok: false, error: `progression.checkRuns.${ck} typos must be an integer between 0 and opportunities.` };
+            }
+            if (
+              Object.prototype.hasOwnProperty.call(run, 'errorRatePct') &&
+              (typeof run.errorRatePct !== 'number' ||
+                !Number.isFinite(run.errorRatePct) ||
+                run.errorRatePct < 0 ||
+                run.errorRatePct > 100)
+            ) {
+              return { ok: false, error: `progression.checkRuns.${ck} errorRatePct must be a number between 0 and 100.` };
+            }
+            cleanRuns.push({
+              typos: run.typos,
+              opportunities: run.opportunities,
+              errorRatePct: +((run.typos / run.opportunities) * 100).toFixed(1),
+            });
+          }
+          if (cleanRuns.length > 0) normalizedProgression.checkRuns[ck] = cleanRuns;
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(prog, 'nextCheckIndex')) {
+        if (!isPlainObject(prog.nextCheckIndex)) {
+          return { ok: false, error: '"progression.nextCheckIndex" must be a plain object.' };
+        }
+        for (const [nk, nv] of Object.entries(prog.nextCheckIndex)) {
+          if (!isAllowedProgressionCursorKey(nk)) {
+            return { ok: false, error: `Rejected unknown cursor key "${nk}" inside progression.nextCheckIndex.` };
+          }
+          if (typeof nv !== 'number' || !Number.isSafeInteger(nv) || nv < 0 || nv > 999) {
+            return { ok: false, error: `progression.nextCheckIndex.${nk} must be an integer between 0 and 999.` };
+          }
+          normalizedProgression.nextCheckIndex[nk] = nv;
+        }
+      }
+    }
+
+    return { ok: true, profile: normalized, progression: normalizedProgression };
   }
 
   const REPLAY_FIXTURE = {
@@ -2255,6 +3483,7 @@
       breathValidCoverageSec: dur,
       breathCoverageRatio: 1,
       breathMeasured: true,
+      breathHoldThresholdSec: 6.0,
       breathRateBpm: null,
       restingBaseBpm: baseBpm,
       peakPulseDeltaBpm,
@@ -2271,11 +3500,13 @@
       blinkGaps: REPLAY_FIXTURE.blinkGaps,
       timingSequence: {
         leadTimeSec,
+        matchedHolds: 1,
         primaryHoldStartSec: primaryHoldRaw.start,
         primaryFirstTypoSec: primaryTypo.t,
         primaryPulsePeakSec,
         primaryPulsePeakDeltaBpm: peakPulseDeltaBpm,
         primaryExhaleSec,
+        primaryClearanceTag: 'Exhale auto-clear',
         primarySettleSec: settleSec,
       },
       headlineHtml: `Breath held <em>${leadTimeSec.toFixed(1)}s before</em> the bracket typo — cleared cleanly on exhale.`,
@@ -2286,10 +3517,10 @@
       insights: {
         timingHtml: `The bracket typo began <strong>${leadTimeSec.toFixed(1)}s after</strong> chest motion flattened — pulse peaked at ${peakDeltaStr} bpm at ${primaryPulsePeakSec.toFixed(1)}s.`,
         timingText: `The bracket typo began ${leadTimeSec.toFixed(1)}s after chest motion flattened — pulse peaked at ${peakDeltaStr} bpm at ${primaryPulsePeakSec.toFixed(1)}s.`,
-        exhaleHtml: `Smooth exhale detected at <strong>${primaryExhaleSec.toFixed(1)}s</strong>; pulse settled toward resting base over the next ${settleSec.toFixed(1)}s.`,
-        exhaleText: `Smooth exhale detected at ${primaryExhaleSec.toFixed(1)}s; pulse settled toward resting base over the next ${settleSec.toFixed(1)}s.`,
-        blinkHtml: `Average <strong>${blinkRatePerMin.toFixed(1)} blinks/min</strong> (${REPLAY_FIXTURE.blinks.length} blinks recorded) with zero stare gaps over 8s.`,
-        blinkText: `Average ${blinkRatePerMin.toFixed(1)} blinks/min (${REPLAY_FIXTURE.blinks.length} blinks recorded) with zero stare gaps over 8s.`,
+        exhaleHtml: `Exhale auto-clear detected at <strong>${primaryExhaleSec.toFixed(1)}s</strong>; pulse settled toward resting base over the next ${settleSec.toFixed(1)}s.`,
+        exhaleText: `Exhale auto-clear detected at ${primaryExhaleSec.toFixed(1)}s; pulse settled toward resting base over the next ${settleSec.toFixed(1)}s.`,
+        blinkHtml: `<strong>${REPLAY_FIXTURE.blinks.length} blinks recorded</strong> across this offline preview.`,
+        blinkText: `${REPLAY_FIXTURE.blinks.length} blinks recorded across this offline preview.`,
       },
       initialScrubTimeSec: primaryTypo.t,
       evalWpm: evalReplayWpm,
@@ -2312,6 +3543,18 @@
       hasValidBreathMeasurement,
       SYNTAX_CATEGORY_KEYS,
       SYNTAX_CATEGORY_META,
+      PATTERN_LANGUAGES,
+      PATTERN_DEPTHS,
+      MULTI_LANG_DRILL_BANK,
+      CUSTOM_CODE_EXAMPLES,
+      normalizeCodeLine,
+      parsePastedCodeOrDiff,
+      buildSelectedCustomCodeText,
+      createEmptyProgression,
+      cloneProgression,
+      hasAnyProgression,
+      getDrillSlotKey,
+      formatPatternShortfall,
       classifySyntaxChar,
       createEmptyPatternProfile,
       analyzeRunSyntaxStats,
@@ -2389,7 +3632,7 @@
       proseCursor: 118,
       codeCursor: 98,
       proseWrongIndices: [108],
-      codeWrongIndices: [26],
+      codeWrongIndices: [],
       elapsedSec: 17.3,
       wpm: 68,
       acc: 97.4,
@@ -2625,6 +3868,9 @@
     codeIndex: 0,
     customText: '',
     customFormat: 'prose',
+    customParsed: null,
+    customSelectedLineIndices: [],
+    customLineMeta: [],
     activePassageText: '',
     activePassageTitle: 'Quiet Rhythm',
     activePassageLang: 'Prose',
@@ -2647,17 +3893,24 @@
     lastBeforeInputAt: 0,
     pasteHintText: '',
 
-    // Personal Syntax Weakness Profile & Return-Tomorrow Drill (RAM only)
+    // Personal Syntax Weakness Profile, Multi-Language Drills & Progression (RAM only)
     weaknessProfile: createEmptyPatternProfile(),
     sessionBaselineProfile: createEmptyPatternProfile(),
     drillPracticeProfile: createEmptyPatternProfile(),
     importedPatternBaseline: null,
+    patternProgression: createEmptyProgression(),
+    patternLanguage: 'typescript',
+    patternDepth: 'standard',
+    selectedPatternCategory: null,
     seenPassageTexts: new Set(),
     weaknessDrillSession: null,
     verificationResult: null,
     patternErrorMsg: '',
     patternImportStatus: '',
     patternSeed: 0,
+
+    // Adaptive Breath-Hold Cue Sensitivity (RAM only · 0 disk write)
+    breathHoldThresholdSec: 6,
 
     // In-memory 5-sprint RAM history rail (never persisted to disk)
     ramHistory: [],
@@ -2775,6 +4028,7 @@
     wpmCluster: document.getElementById('wpmCluster'),
     zenModeTag: document.getElementById('zenModeTag'),
     liveWpm: document.getElementById('liveWpm'),
+    liveWpmUnit: document.getElementById('liveWpmUnit'),
     liveAcc: document.getElementById('liveAcc'),
     flowBadge: document.getElementById('flowBadge'),
     flowBadgeText: document.getElementById('flowBadgeText'),
@@ -2861,10 +4115,20 @@
     drillPhraseQuote: document.getElementById('drillPhraseQuote'),
     drillPhraseBtn: document.getElementById('drillPhraseBtn'),
     drillPhraseBtnLabel: document.getElementById('drillPhraseBtnLabel'),
+    jumpOverlapBtn: document.getElementById('jumpOverlapBtn'),
+    jumpOverlapBtnLabel: document.getElementById('jumpOverlapBtnLabel'),
     attemptDeltaPanel: document.getElementById('attemptDeltaPanel'),
     attemptDeltaKicker: document.getElementById('attemptDeltaKicker'),
     attemptDeltaScopeNote: document.getElementById('attemptDeltaScopeNote'),
     attemptDeltaGrid: document.getElementById('attemptDeltaGrid'),
+    proofPanel: document.getElementById('proofPanel'),
+    proofSameLineVal: document.getElementById('proofSameLineVal'),
+    proofSameLineMeta: document.getElementById('proofSameLineMeta'),
+    proofCheckLineVal: document.getElementById('proofCheckLineVal'),
+    proofCheckLineMeta: document.getElementById('proofCheckLineMeta'),
+    proofRetryCheckBtn: document.getElementById('proofRetryCheckBtn'),
+    proofMultiSessionVal: document.getElementById('proofMultiSessionVal'),
+    proofMultiSessionMeta: document.getElementById('proofMultiSessionMeta'),
     ramHistoryRail: document.getElementById('ramHistoryRail'),
     ramHistoryCount: document.getElementById('ramHistoryCount'),
     ramHistoryChips: document.getElementById('ramHistoryChips'),
@@ -2893,12 +4157,19 @@
     keyboardOnlyBtn: document.getElementById('keyboardOnlyBtn'),
     previewBadge: document.getElementById('previewBadge'),
     consentPreviewBadge: document.getElementById('consentPreviewBadge'),
+    breathThresh4Btn: document.getElementById('breathThresh4Btn'),
+    breathThresh6Btn: document.getElementById('breathThresh6Btn'),
+    breathThresh8Btn: document.getElementById('breathThresh8Btn'),
+    liveReadinessDot: document.getElementById('liveReadinessDot'),
+    liveReadinessSpec: document.getElementById('liveReadinessSpec'),
+    liveReadinessStatus: document.getElementById('liveReadinessStatus'),
 
     weaknessCard: document.getElementById('weaknessCard'),
     weaknessKicker: document.getElementById('weaknessKicker'),
     weaknessRecommendation: document.getElementById('weaknessRecommendation'),
     weaknessStatusPill: document.getElementById('weaknessStatusPill'),
     weaknessVerdictBox: document.getElementById('weaknessVerdictBox'),
+    replayTrendSparkline: document.getElementById('replayTrendSparkline'),
     replayPatternImportStatus: document.getElementById('replayPatternImportStatus'),
     replayPatternError: document.getElementById('replayPatternError'),
     replayPatternErrorText: document.getElementById('replayPatternErrorText'),
@@ -2911,11 +4182,20 @@
     patternDialog: document.getElementById('patternDialog'),
     closePatternBtn: document.getElementById('closePatternBtn'),
     dialogPatternStatusPill: document.getElementById('dialogPatternStatusPill'),
+    patLangTsBtn: document.getElementById('patLangTsBtn'),
+    patLangPyBtn: document.getElementById('patLangPyBtn'),
+    patLangRsBtn: document.getElementById('patLangRsBtn'),
+    patLangSqlBtn: document.getElementById('patLangSqlBtn'),
+    patDepthStdBtn: document.getElementById('patDepthStdBtn'),
+    patDepthDeepBtn: document.getElementById('patDepthDeepBtn'),
     patternErrorBanner: document.getElementById('patternErrorBanner'),
     patternErrorBannerText: document.getElementById('patternErrorBannerText'),
     patternImportStatus: document.getElementById('patternImportStatus'),
     dialogVerificationBox: document.getElementById('dialogVerificationBox'),
+    dialogTrendSparkline: document.getElementById('dialogTrendSparkline'),
     dialogCategoryGrid: document.getElementById('dialogCategoryGrid'),
+    dialogRecommendationReason: document.getElementById('dialogRecommendationReason'),
+    resetPatternFocusBtn: document.getElementById('resetPatternFocusBtn'),
     dialogRecommendationText: document.getElementById('dialogRecommendationText'),
     dialogDrillPreview: document.getElementById('dialogDrillPreview'),
     startPatternDrillBtn: document.getElementById('startPatternDrillBtn'),
@@ -2931,6 +4211,14 @@
     customCharCount: document.getElementById('customCharCount'),
     customFmtProse: document.getElementById('customFmtProse'),
     customFmtCode: document.getElementById('customFmtCode'),
+    customExTsBtn: document.getElementById('customExTsBtn'),
+    customExPyBtn: document.getElementById('customExPyBtn'),
+    customExRsBtn: document.getElementById('customExRsBtn'),
+    customExSqlBtn: document.getElementById('customExSqlBtn'),
+    customLinePicker: document.getElementById('customLinePicker'),
+    customPickerSummary: document.getElementById('customPickerSummary'),
+    customSelectAllLinesBtn: document.getElementById('customSelectAllLinesBtn'),
+    customLineList: document.getElementById('customLineList'),
     applyCustomBtn: document.getElementById('applyCustomBtn'),
 
     replayNewSprintBtn: document.getElementById('replayNewSprintBtn'),
@@ -3606,6 +4894,95 @@
     }
   }
 
+  function hasImpossibleTimestampBurst(timeline) {
+    if (!Array.isArray(timeline) || timeline.length < 4) return false;
+    for (let i = 0; i <= timeline.length - 4; i++) {
+      if (
+        typeof timeline[i + 3]?.t === 'number' &&
+        typeof timeline[i]?.t === 'number' &&
+        timeline[i + 3].t - timeline[i].t <= 0.02
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isLiveSpeedWithheld() {
+    return Boolean(app.sprintMultiCharInput || hasImpossibleTimestampBurst(app.sprintKeyTimeline));
+  }
+
+  function closeOtherDialogs(exceptDlg) {
+    for (const dlg of [dom.consentDialog, dom.customPasteDialog, dom.patternDialog]) {
+      if (dlg && dlg !== exceptDlg && dlg.open && typeof dlg.close === 'function') {
+        dlg.close();
+      }
+    }
+  }
+
+  function syncBreathThresholdUI() {
+    const btns = [
+      [4, dom.breathThresh4Btn],
+      [6, dom.breathThresh6Btn],
+      [8, dom.breathThresh8Btn],
+    ];
+    for (const [val, btn] of btns) {
+      if (!btn) continue;
+      const active = app.breathHoldThresholdSec === val;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+    updateLiveReadinessUI();
+  }
+
+  function updateLiveReadinessUI() {
+    if (dom.liveReadinessDot) {
+      dom.liveReadinessDot.dataset.tone = app.cameraOn
+        ? app.calibration.breathStable
+          ? 'jade'
+          : app.framing.ringTone || 'amber'
+        : app.cameraState === 'error'
+          ? 'amber'
+          : '';
+    }
+    if (dom.liveReadinessStatus) {
+      const thresh = app.breathHoldThresholdSec;
+      if (app.cameraOn) {
+        const fpsPart = app.fps ? `${Math.round(app.fps)} fps` : 'FPS warming up';
+        const framePart = app.framing.shortLabel || 'Checking framing';
+        const breathPart = app.calibration.breathStable
+          ? `Breath locked · ${thresh}s cue (Exhale auto-clear vs Manual Shift+Space)`
+          : 'Breath warming up (30s) · Keyboard-only fallback if signal absent';
+        dom.liveReadinessStatus.textContent = `${fpsPart} · ${framePart} · ${breathPart}`;
+      } else if (app.cameraState === 'starting') {
+        dom.liveReadinessStatus.textContent = `Starting camera · ${thresh}s hold threshold · awaiting worker confirmation`;
+      } else if (app.cameraState === 'error') {
+        dom.liveReadinessStatus.textContent = 'Camera error · Keyboard-only · Breath Unmeasured fallback active';
+      } else {
+        dom.liveReadinessStatus.textContent =
+          `Keyboard-only · Breath Unmeasured · Cue threshold ${thresh}s (Exhale auto-clear vs Manual clear)`;
+      }
+    }
+  }
+
+  async function setBreathHoldThreshold(sec) {
+    const num = Number(sec);
+    if (num !== 4 && num !== 6 && num !== 8) return false;
+    app.breathHoldThresholdSec = num;
+    syncBreathThresholdUI();
+    if (!previewMode && app.ownerToken) {
+      try {
+        await fetch('/api/session/settings', {
+          method: 'POST',
+          headers: ownerJsonHeaders(),
+          body: JSON.stringify({ breathHoldThresholdSec: num }),
+        });
+      } catch (_) {}
+    }
+    showToast(`Breath-hold cue threshold set to ${num}s (RAM only)`);
+    return true;
+  }
+
   /* ========================================================================
      Telemetry UI Sync (Zero Faked Physiology)
      ======================================================================== */
@@ -3623,8 +5000,16 @@
     if (dom.wpmCluster) dom.wpmCluster.hidden = isZen;
     if (dom.zenModeTag) dom.zenModeTag.hidden = !isZen;
 
-    dom.liveWpm.textContent = String(Math.round(app.wpm));
+    const liveWithheld = isLiveSpeedWithheld();
+    if (liveWithheld) {
+      dom.liveWpm.textContent = 'Withheld';
+      if (dom.liveWpmUnit) dom.liveWpmUnit.hidden = true;
+    } else {
+      dom.liveWpm.textContent = String(Math.round(app.wpm));
+      if (dom.liveWpmUnit) dom.liveWpmUnit.hidden = false;
+    }
     dom.liveAcc.textContent = `${app.acc.toFixed(1)}%`;
+    updateLiveReadinessUI();
 
     if (previewMode) {
       dom.camStatusText.textContent = app.cameraOn ? 'Camera On' : 'Camera Off';
@@ -3889,6 +5274,13 @@
     if (typeof snap.fps === 'number' && Number.isFinite(snap.fps)) {
       app.fps = snap.fps;
     }
+    if (
+      typeof snap.breathHoldThresholdSec === 'number' &&
+      (snap.breathHoldThresholdSec === 4 || snap.breathHoldThresholdSec === 6 || snap.breathHoldThresholdSec === 8)
+    ) {
+      app.breathHoldThresholdSec = snap.breathHoldThresholdSec;
+      syncBreathThresholdUI();
+    }
     if (typeof snap.sessionLimitMs === 'number' && Number.isFinite(snap.sessionLimitMs)) {
       app.cameraBudgetMs = snap.sessionLimitMs;
     } else if (typeof snap.cameraBudgetMs === 'number' && Number.isFinite(snap.cameraBudgetMs)) {
@@ -4039,6 +5431,9 @@
       app.activeHoldStartSec = null;
     }
     loadActivePassage();
+    if (getApiPassageMode() === 'code') {
+      advanceAutoIndentAfterNewline(getActiveText());
+    }
     if (!previewMode && app.ownerToken) {
       fetch('/api/session/sprint/reset', {
         method: 'POST',
@@ -4156,6 +5551,8 @@
       passageText: completedPassage,
       keyTimeline: [...app.sprintKeyTimeline],
       hasMultiCharBurst: sprintHadMultiChar,
+      speedWithheld: Boolean(sprintHadMultiChar || hasImpossibleTimestampBurst(app.sprintKeyTimeline)),
+      breathHoldThresholdSec: app.breathHoldThresholdSec,
       fps: app.fps,
       breathRateBpm:
         !usedTypingFallback && app.calibration.breathRateStable && typeof app.breathRate === 'number'
@@ -4185,21 +5582,69 @@
       });
 
       if (activeWeaknessDrill.stepIndex >= 3) {
+        const checkCompletion = {
+          ...lineCompletion,
+          speedWithheld: Boolean(
+            model.speedWithheld || lineCompletion.speedWithheld || sprintHadMultiChar
+          ),
+          multiCharDetected: Boolean(
+            sprintHadMultiChar || model.hasMultiCharBurst || lineCompletion.speedWithheld
+          ),
+        };
         const verRes = compareVerificationAgainstBaseline(
           activeWeaknessDrill.category,
           activeWeaknessDrill.baselineStats,
           runSyntaxProfile.categories[activeWeaknessDrill.category],
-          lineCompletion
+          checkCompletion
         );
         app.verificationResult = verRes;
         model.verificationResult = verRes;
-        if (lineCompletion.valid) {
-          // Keep drill & separate check attempts strictly isolated from baseline export totals
+        if (verRes && verRes.comparable === true && lineCompletion.valid) {
+          // Keep drill & separate check attempts strictly isolated from exported baseline counts
           app.drillPracticeProfile = mergePatternProfiles(app.drillPracticeProfile, runSyntaxProfile);
+          const catKey = activeWeaknessDrill.category;
+          const prevRuns = Array.isArray(app.patternProgression.checkRuns[catKey])
+            ? app.patternProgression.checkRuns[catKey]
+            : [];
+          app.patternProgression.checkRuns[catKey] = [
+            ...prevRuns,
+            {
+              typos: verRes.verification.typos,
+              opportunities: verRes.verification.opportunities,
+              errorRatePct: verRes.verification.errorRatePct,
+            },
+          ].slice(-MAX_PROGRESSION_RUNS);
+          const slotKey = getDrillSlotKey(
+            catKey,
+            activeWeaknessDrill.language || app.patternLanguage,
+            activeWeaknessDrill.depth || app.patternDepth
+          );
+          const curIdx = Number.isSafeInteger(app.patternProgression.nextCheckIndex[slotKey])
+            ? app.patternProgression.nextCheckIndex[slotKey]
+            : activeWeaknessDrill.pack && typeof activeWeaknessDrill.pack.checkIndexUsed === 'number'
+              ? activeWeaknessDrill.pack.checkIndexUsed
+              : 0;
+          app.patternProgression.nextCheckIndex[slotKey] = (curIdx + 1) % 1000;
           app.weaknessDrillSession = null;
-          verificationOutcomeToast = verRes
-            ? `Separate Check Line: ${verRes.outcomeLabel}`
-            : 'Separate Check Line complete';
+          verificationOutcomeToast = `Separate Check Line: ${verRes.outcomeLabel}`;
+        } else if (verRes && verRes.status === 'multi_char_withheld') {
+          // Multi-char input NEVER earns Improved and NEVER updates baseline/trend; offer direct retry
+          app.weaknessDrillSession = { ...activeWeaknessDrill, stepIndex: 3 };
+          verificationOutcomeToast = verRes.summaryText;
+        } else if (verRes && verRes.status === 'insufficient_sample' && lineCompletion.valid) {
+          // Manual practice check line completed cleanly with <3 baseline opps or <2 baseline typos
+          app.drillPracticeProfile = mergePatternProfiles(app.drillPracticeProfile, runSyntaxProfile);
+          const slotKey = getDrillSlotKey(
+            activeWeaknessDrill.category,
+            activeWeaknessDrill.language || app.patternLanguage,
+            activeWeaknessDrill.depth || app.patternDepth
+          );
+          const curIdx = Number.isSafeInteger(app.patternProgression.nextCheckIndex[slotKey])
+            ? app.patternProgression.nextCheckIndex[slotKey]
+            : 0;
+          app.patternProgression.nextCheckIndex[slotKey] = (curIdx + 1) % 1000;
+          app.weaknessDrillSession = null;
+          verificationOutcomeToast = 'Practice check line complete (baseline below comparison threshold)';
         } else {
           // Keep Step 4 ready so user can retry the separate check line to 100% completion
           app.weaknessDrillSession = { ...activeWeaknessDrill, stepIndex: 3 };
@@ -4225,10 +5670,12 @@
       app.lastAttemptDelta = null;
       app.drillBaselineAttempt = null;
     } else {
-      // Accumulate syntax opportunities & typos across completed normal / Custom / line sprints
-      app.sessionBaselineProfile = mergePatternProfiles(app.sessionBaselineProfile, runSyntaxProfile);
-      app.patternImportStatus = '';
-      recomputeWeaknessProfile();
+      // Accumulate syntax opportunities & typos ONLY from normal single-keystroke sprints
+      if (!model.speedWithheld) {
+        app.sessionBaselineProfile = mergePatternProfiles(app.sessionBaselineProfile, runSyntaxProfile);
+        app.patternImportStatus = '';
+        recomputeWeaknessProfile();
+      }
 
       if (wasDrill && app.drillBaselineAttempt) {
         const computedDelta = computeAttemptDelta(app.drillBaselineAttempt, model, {
@@ -4432,6 +5879,7 @@
         body: JSON.stringify({
           consented: true,
           visible: isWindowVisible(),
+          breathHoldThresholdSec: app.breathHoldThresholdSec,
         }),
       });
       if (attemptId !== app.startAttemptId) return false;
@@ -4590,6 +6038,7 @@
         Boolean(app.customText) ||
         hasAnyWeaknessStats(app.weaknessProfile) ||
         hasAnyWeaknessStats(app.drillPracticeProfile) ||
+        hasAnyProgression(app.patternProgression) ||
         app.importedPatternBaseline !== null ||
         app.drillBaselineAttempt !== null ||
         app.weaknessDrillSession !== null ||
@@ -4688,11 +6137,16 @@
     app.lastAttemptDelta = null;
     app.activeRoughPhrase = null;
     app.customText = '';
+    app.customParsed = null;
+    app.customSelectedLineIndices = [];
+    app.customLineMeta = [];
     app.pasteHintText = '';
     app.weaknessProfile = createEmptyPatternProfile();
     app.sessionBaselineProfile = createEmptyPatternProfile();
     app.drillPracticeProfile = createEmptyPatternProfile();
     app.importedPatternBaseline = null;
+    app.patternProgression = createEmptyProgression();
+    app.selectedPatternCategory = null;
     app.seenPassageTexts = new Set();
     app.weaknessDrillSession = null;
     app.verificationResult = null;
@@ -4751,19 +6205,32 @@
     if (dom.attemptDeltaPanel) dom.attemptDeltaPanel.hidden = true;
     if (dom.attemptDeltaGrid) dom.attemptDeltaGrid.innerHTML = '';
     if (dom.attemptDeltaScopeNote) dom.attemptDeltaScopeNote.textContent = '';
+    if (dom.jumpOverlapBtn) dom.jumpOverlapBtn.hidden = true;
+    if (dom.proofPanel) dom.proofPanel.hidden = true;
+    if (dom.proofRetryCheckBtn) dom.proofRetryCheckBtn.hidden = true;
     if (dom.weaknessCard) dom.weaknessCard.hidden = true;
     if (dom.weaknessVerdictBox) {
       dom.weaknessVerdictBox.hidden = true;
       dom.weaknessVerdictBox.innerHTML = '';
     }
+    if (dom.replayTrendSparkline) {
+      dom.replayTrendSparkline.hidden = true;
+      dom.replayTrendSparkline.innerHTML = '';
+    }
     if (dom.dialogVerificationBox) {
       dom.dialogVerificationBox.hidden = true;
       dom.dialogVerificationBox.innerHTML = '';
+    }
+    if (dom.dialogTrendSparkline) {
+      dom.dialogTrendSparkline.hidden = true;
+      dom.dialogTrendSparkline.innerHTML = '';
     }
     if (dom.dialogDrillPreview) {
       dom.dialogDrillPreview.hidden = true;
       dom.dialogDrillPreview.innerHTML = '';
     }
+    if (dom.customLinePicker) dom.customLinePicker.hidden = true;
+    if (dom.customLineList) dom.customLineList.innerHTML = '';
     if (dom.patternErrorBanner) dom.patternErrorBanner.hidden = true;
     if (dom.replayPatternError) dom.replayPatternError.hidden = true;
     if (dom.patternImportStatus) {
@@ -4883,7 +6350,7 @@
   }
 
   function advanceAutoIndentAfterNewline(text) {
-    while (app.cursor < text.length && text[app.cursor] === ' ') {
+    while (app.cursor < text.length && (text[app.cursor] === ' ' || text[app.cursor] === '\t')) {
       app.autoIndentSet.add(app.cursor);
       app.cursor += 1;
     }
@@ -4900,9 +6367,14 @@
 
   function handleBackspaceAction() {
     if (app.state === 'replay' || app.sprintCompleting) return;
-    if (app.cursor > 0) {
+    const text = getActiveText();
+    let minCursor = 0;
+    while (minCursor < text.length && app.autoIndentSet.has(minCursor)) {
+      minCursor += 1;
+    }
+    if (app.cursor > minCursor) {
       app.cursor -= 1;
-      while (app.cursor > 0 && app.autoIndentSet.has(app.cursor)) {
+      while (app.cursor > minCursor && app.autoIndentSet.has(app.cursor)) {
         app.autoIndentSet.delete(app.cursor);
         app.cursor -= 1;
       }
@@ -5228,21 +6700,22 @@
       ...(isMultiCharEvent ? { multiChar: true } : {}),
     });
 
+    const liveWithheld = isLiveSpeedWithheld();
     const elapsedMin = Math.max(0.05, elapsedSec / 60);
-    if (app.liveTypedCount >= 3) {
+    if (!liveWithheld && app.liveTypedCount >= 3) {
       const instantWpm = app.liveTypedCount / 5 / elapsedMin;
       app.wpm = app.wpm === 0 ? instantWpm : Math.max(20, Math.min(180, app.wpm * 0.65 + instantWpm * 0.35));
     }
     const totalChecked = Math.max(1, app.liveTypedCount);
     app.acc = Math.max(0, ((totalChecked - app.wrongSet.size) / totalChecked) * 100);
 
-    if (app.wpm > 0) {
+    if (!liveWithheld && app.wpm > 0) {
       app.sprintWpmSamples.push({ t: +elapsedSec.toFixed(2), wpm: Math.round(app.wpm) });
     }
     if (isWrong) {
       app.sprintTypos.push({
         t: +elapsedSec.toFixed(2),
-        wpm: app.wpm > 0 ? Math.round(app.wpm) : null,
+        wpm: !liveWithheld && app.wpm > 0 ? Math.round(app.wpm) : null,
         cursor: charIndex,
       });
     }
@@ -5258,7 +6731,7 @@
         method: 'POST',
         headers: ownerJsonHeaders(),
         body: JSON.stringify({
-          wpm: app.wpm > 0 ? app.wpm : null,
+          wpm: !liveWithheld && app.wpm > 0 ? app.wpm : null,
           isWrong,
           cursor: charIndex,
           acc: +app.acc.toFixed(1),
@@ -6171,6 +7644,134 @@
         dom.attemptDeltaPanel.hidden = true;
       }
     }
+
+    if (dom.jumpOverlapBtn) {
+      const hasOverlap = Boolean(
+        model.cameraUsed &&
+          model.timingSequence &&
+          model.timingSequence.matchedHolds > 0 &&
+          typeof model.timingSequence.primaryFirstTypoSec === 'number'
+      );
+      dom.jumpOverlapBtn.hidden = !hasOverlap;
+      if (hasOverlap) {
+        const tag = model.timingSequence.primaryClearanceTag
+          ? ` · ${model.timingSequence.primaryClearanceTag}`
+          : '';
+        setBtnLabel(
+          dom.jumpOverlapBtn,
+          dom.jumpOverlapBtnLabel,
+          `Jump to Overlap (${model.timingSequence.primaryFirstTypoSec.toFixed(1)}s${tag})`
+        );
+      }
+    }
+
+    renderProofPanel(model);
+  }
+
+  function renderProofPanel(model) {
+    if (!dom.proofPanel) return;
+    const hasStats = hasAnyWeaknessStats(app.weaknessProfile);
+    const hasProg = hasAnyProgression(app.patternProgression);
+    const showProof = Boolean(
+      model &&
+        !(previewMode && app.samplePreviewActive && !hasStats && !hasProg && !app.verificationResult) &&
+        (model.attemptDelta ||
+          model.isLinePracticeAttempt1 ||
+          model.isWeaknessDrill ||
+          app.verificationResult ||
+          hasStats ||
+          hasProg ||
+          app.ramHistory.length > 0)
+    );
+    dom.proofPanel.hidden = !showProof;
+    if (!showProof) return;
+
+    // Column 1: Same-Line Retry (identical span)
+    const delta = model && model.attemptDelta ? model.attemptDelta : null;
+    if (dom.proofSameLineVal && dom.proofSameLineMeta) {
+      if (delta && delta.comparable === false) {
+        const a2 = delta.attempt2 || { completedChars: 0, expectedChars: 0 };
+        dom.proofSameLineVal.textContent = `Incomplete (${a2.completedChars}/${a2.expectedChars} chars)`;
+        dom.proofSameLineMeta.textContent = 'Finish 100% of the identical span to compare';
+      } else if (delta && delta.typos) {
+        const spanChars = delta.spanRange ? delta.spanRange.charLength : 0;
+        let denomPart = `${delta.typos.from} → ${delta.typos.to} typos`;
+        if (model && model.passageText) {
+          const lineStats = analyzeRunSyntaxStats(model.passageText, model.keyTimeline, model.typos);
+          const parenOpps = lineStats.categories.parentheses.opportunities;
+          if (parenOpps > 0 && delta.typos.from <= parenOpps && delta.typos.to <= parenOpps) {
+            denomPart = `${delta.typos.from}/${parenOpps} → ${delta.typos.to}/${parenOpps}`;
+          }
+        }
+        dom.proofSameLineVal.textContent = `${denomPart}${spanChars ? ` · ${spanChars} chars` : ''}`;
+        dom.proofSameLineMeta.textContent = delta.speedWithheld
+          ? 'Identical span · Speed withheld (multi-char input)'
+          : 'Identical span memory check';
+      } else if (model && model.isLinePracticeAttempt1) {
+        const lineStats = analyzeRunSyntaxStats(model.passageText, model.keyTimeline, model.typos);
+        const pOpps = lineStats.categories.parentheses.opportunities;
+        const pTyps = lineStats.categories.parentheses.typos;
+        dom.proofSameLineVal.textContent =
+          pOpps > 0
+            ? `Attempt 1: ${pTyps}/${pOpps} parens (${model.typos.length} ${model.typos.length === 1 ? 'typo' : 'typos'})`
+            : `Attempt 1: ${model.typos.length} ${model.typos.length === 1 ? 'typo' : 'typos'}`;
+        dom.proofSameLineMeta.textContent = 'Run Attempt 2 on this exact span to verify';
+      } else {
+        dom.proofSameLineVal.textContent = 'Not run yet';
+        dom.proofSameLineMeta.textContent = 'Click Drill Rough Phrase for an identical-span retry';
+      }
+    }
+
+    // Column 2: Unseen Check Line (strictly separated from same-line memory)
+    const ver = app.verificationResult;
+    if (dom.proofCheckLineVal && dom.proofCheckLineMeta) {
+      if (ver && ver.comparable === true) {
+        dom.proofCheckLineVal.textContent = `This check line: ${ver.verification.typos}/${ver.verification.opportunities} (${ver.verification.errorRatePct.toFixed(1)}%) vs Baseline ${ver.baseline.typos}/${ver.baseline.opportunities} (${ver.baseline.errorRatePct.toFixed(1)}%)`;
+        const catRuns = Array.isArray(app.patternProgression.checkRuns[ver.category])
+          ? app.patternProgression.checkRuns[ver.category]
+          : [];
+        const passedIndependent = catRuns.filter((r) => r.errorRatePct < ver.baseline.errorRatePct).length;
+        dom.proofCheckLineMeta.textContent =
+          passedIndependent >= 2
+            ? `${passedIndependent} independent check lines improved vs baseline`
+            : 'Single check line only — pass >=2 independent check lines before claiming durable transfer';
+        if (dom.proofRetryCheckBtn) dom.proofRetryCheckBtn.hidden = true;
+      } else if (ver && ver.status === 'multi_char_withheld') {
+        dom.proofCheckLineVal.textContent = 'Check withheld (multi-char input)';
+        dom.proofCheckLineMeta.textContent = 'Type single keystrokes to verify — baseline & trend untouched';
+        if (dom.proofRetryCheckBtn) dom.proofRetryCheckBtn.hidden = false;
+      } else if (ver && ver.status === 'incomplete_span') {
+        dom.proofCheckLineVal.textContent = `Incomplete (${ver.completedChars || 0}/${ver.expectedChars || 0} chars)`;
+        dom.proofCheckLineMeta.textContent = 'Finish 100% of the separate check line to compare';
+        if (dom.proofRetryCheckBtn) dom.proofRetryCheckBtn.hidden = false;
+      } else {
+        dom.proofCheckLineVal.textContent = 'Pending check line';
+        dom.proofCheckLineMeta.textContent = 'Run 3 targeted drills + 1 Separate Check Line in Patterns';
+        if (dom.proofRetryCheckBtn) dom.proofRetryCheckBtn.hidden = true;
+      }
+    }
+
+    // Column 3: Multi-Session Return (cross-session progression count & non-repeating check cursor)
+    if (dom.proofMultiSessionVal && dom.proofMultiSessionMeta) {
+      const evalRes = getActiveWeaknessEval();
+      const focusCat =
+        (ver && ver.category) ||
+        app.selectedPatternCategory ||
+        evalRes.recommendedCategory ||
+        'parentheses';
+      const slotKey = getDrillSlotKey(focusCat, app.patternLanguage, app.patternDepth);
+      const totalRuns = Object.values(app.patternProgression.checkRuns || {}).reduce(
+        (sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0),
+        0
+      );
+      const nextCursor = getNextCheckIndexFor(focusCat, app.patternLanguage, app.patternDepth);
+      const langLabel = PATTERN_LANGUAGE_LABELS[app.patternLanguage] || 'TypeScript';
+      dom.proofMultiSessionVal.textContent = `${totalRuns} check ${totalRuns === 1 ? 'run' : 'runs'} · Next #${nextCursor + 1} (${langLabel})`;
+      dom.proofMultiSessionMeta.textContent =
+        app.importedPatternBaseline !== null
+          ? 'Imported baseline active · Export Pattern JSON to carry cursor to next session'
+          : 'Counts & check cursor only · 0 code, 0 timestamps, 0 auto disk writes';
+    }
   }
 
   function renderRamHistoryRail() {
@@ -6325,26 +7926,121 @@
     return evaluateSyntaxWeaknesses(app.weaknessProfile);
   }
 
+  function getNextCheckIndexFor(category, language = app.patternLanguage, depth = app.patternDepth) {
+    const slotKey = getDrillSlotKey(category, language, depth);
+    const cursors = (app.patternProgression && app.patternProgression.nextCheckIndex) || {};
+    if (Number.isSafeInteger(cursors[slotKey])) return cursors[slotKey];
+    const langKey = `${category}:${language}`;
+    if (Number.isSafeInteger(cursors[langKey])) return cursors[langKey];
+    if (Number.isSafeInteger(cursors[category])) return cursors[category];
+    return 0;
+  }
+
+  function syncPatternControlButtons() {
+    const langBtns = [
+      ['typescript', dom.patLangTsBtn],
+      ['python', dom.patLangPyBtn],
+      ['rust', dom.patLangRsBtn],
+      ['sql', dom.patLangSqlBtn],
+    ];
+    for (const [lang, btn] of langBtns) {
+      if (!btn) continue;
+      const active = app.patternLanguage === lang;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+    const depthBtns = [
+      ['standard', dom.patDepthStdBtn],
+      ['deep', dom.patDepthDeepBtn],
+    ];
+    for (const [dep, btn] of depthBtns) {
+      if (!btn) continue;
+      const active = app.patternDepth === dep;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+  }
+
+  function renderPatternTrendSparkline(catKey, containerEl) {
+    if (!containerEl) return;
+    const runs =
+      catKey && app.patternProgression && Array.isArray(app.patternProgression.checkRuns[catKey])
+        ? app.patternProgression.checkRuns[catKey]
+        : [];
+    if (runs.length < 2) {
+      containerEl.hidden = true;
+      containerEl.innerHTML = '';
+      return;
+    }
+    const meta = SYNTAX_CATEGORY_META[catKey] || { label: catKey };
+    const first = runs[0];
+    const last = runs[runs.length - 1];
+    const improving = last.errorRatePct < first.errorRatePct;
+    const worse = last.errorRatePct > first.errorRatePct;
+    const strokeCol = improving ? 'var(--olive)' : worse ? 'var(--gold)' : 'var(--ash)';
+    const w = 220;
+    const h = 34;
+    const padX = 8;
+    const padY = 6;
+    const maxRate = Math.max(25, ...runs.map((r) => r.errorRatePct));
+    const pts = runs.map((r, i) => {
+      const x = padX + (i / Math.max(1, runs.length - 1)) * (w - padX * 2);
+      const y = h - padY - (r.errorRatePct / maxRate) * (h - padY * 2);
+      return { x, y, r };
+    });
+    const pathD = pts
+      .map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+      .join(' ');
+    const dots = pts
+      .map(
+        (p) =>
+          `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.8" fill="${strokeCol}"><title>${p.r.typos}/${p.r.opportunities} (${p.r.errorRatePct.toFixed(1)}%)</title></circle>`
+      )
+      .join('');
+    const labels = runs
+      .map((r, i) => `#${i + 1}: ${r.typos}/${r.opportunities} (${r.errorRatePct.toFixed(1)}%)`)
+      .join(' → ');
+    containerEl.hidden = false;
+    containerEl.innerHTML = `
+      <div class="trend-meta">
+        <span class="trend-kicker">MULTI-SESSION CHECK TREND · ${escapeHtml(meta.label.toUpperCase())}</span>
+        <span class="trend-summary">${escapeHtml(labels)}</span>
+      </div>
+      <svg class="trend-svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" role="img" aria-label="Check line error rate trend across ${runs.length} runs">
+        <line x1="${padX}" y1="${h - padY}" x2="${w - padX}" y2="${h - padY}" stroke="var(--hairline)" stroke-width="1" />
+        <path d="${pathD}" fill="none" stroke="${strokeCol}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+        ${dots}
+      </svg>
+    `;
+  }
+
   function renderCategoryGridHtml(evalRes) {
+    const selectedCat = app.selectedPatternCategory;
     return evalRes.categories
       .map((cat) => {
         const isRec = evalRes.recommendedCategory === cat.key;
+        const isSelected = selectedCat === cat.key;
+        const isActiveFocus = isSelected || (!selectedCat && isRec);
         const ratePart =
           cat.opportunities > 0 ? ` · <strong>${cat.errorRatePct.toFixed(1)}%</strong>` : '';
-        const note = isRec
-          ? 'Recommended focus'
-          : cat.eligible
-            ? 'Eligible weakness'
-            : cat.insufficientReason;
+        const note = isSelected
+          ? isRec
+            ? 'Selected (recommended)'
+            : 'Selected focus'
+          : isRec
+            ? 'Recommended focus'
+            : cat.eligible
+              ? 'Eligible · click to focus'
+              : `${cat.insufficientReason} · click to practice`;
         return `
-          <div class="weakness-cat-cell${isRec ? ' is-recommended' : ''}" data-category="${cat.key}">
+          <button type="button" class="weakness-cat-cell${isActiveFocus ? ' is-recommended' : ''}${isSelected ? ' is-manual' : ''}" data-category="${cat.key}" data-select-category="${cat.key}" aria-pressed="${String(isActiveFocus)}">
             <div class="weakness-cat-top">
               <span class="weakness-cat-name">${escapeHtml(cat.label)}</span>
               <span class="weakness-cat-sym">${escapeHtml(cat.symbols)}</span>
             </div>
             <div class="weakness-cat-stats"><strong>${cat.typos}</strong> / ${cat.opportunities} typos${ratePart}</div>
             <span class="weakness-cat-note">${escapeHtml(note)}</span>
-          </div>
+          </button>
         `;
       })
       .join('');
@@ -6353,25 +8049,32 @@
   function renderVerificationVerdictHtml(ver) {
     if (!ver) return '';
     if (ver.comparable === false) {
+      const retryBtnHtml =
+        ver.status === 'multi_char_withheld' || ver.status === 'incomplete_span' || ver.status === 'repeated_line'
+          ? '<div class="weakness-verdict-actions"><button type="button" class="btn-secondary-studio verdict-retry-btn" data-action="retry-check-line">Run Check Line Again</button></div>'
+          : '';
       return `
         <div class="weakness-verdict-head">
-          <span class="weakness-verdict-title">Separate Check Line · ${escapeHtml(ver.label)}</span>
+          <span class="weakness-verdict-title"><span class="verdict-dot is-warn" aria-hidden="true"></span>Separate Check Line · ${escapeHtml(ver.label)}</span>
           <span class="weakness-verdict-badge">${escapeHtml(ver.outcomeLabel || 'Incomplete span')}</span>
         </div>
         <div class="weakness-verdict-detail">${escapeHtml(ver.summaryText)}</div>
+        ${retryBtnHtml}
       `;
     }
     const badgeCls =
       ver.outcome === 'improved' ? 'is-improved' : ver.outcome === 'worse' ? 'is-worse' : '';
+    const dotCls =
+      ver.outcome === 'improved' ? 'is-good' : ver.outcome === 'worse' ? 'is-worse' : '';
     const sign = ver.deltaPct > 0 ? '+' : '';
     return `
       <div class="weakness-verdict-head">
-        <span class="weakness-verdict-title">Separate Check Line vs Baseline · ${escapeHtml(ver.label)}</span>
+        <span class="weakness-verdict-title"><span class="verdict-dot ${dotCls}" aria-hidden="true"></span>Separate Check Line vs Baseline · ${escapeHtml(ver.label)}</span>
         <span class="weakness-verdict-badge ${badgeCls}">${escapeHtml(ver.outcomeLabel)} (${sign}${ver.deltaPct.toFixed(1)} pts)</span>
       </div>
       <div class="weakness-verdict-detail">
-        Baseline: ${ver.baseline.errorRatePct.toFixed(1)}% (${ver.baseline.typos}/${ver.baseline.opportunities}) →
-        Separate Check Line: <strong>${ver.verification.errorRatePct.toFixed(1)}% (${ver.verification.typos}/${ver.verification.opportunities})</strong>
+        This check line: <strong>${ver.verification.errorRatePct.toFixed(1)}% (${ver.verification.typos}/${ver.verification.opportunities})</strong> vs
+        Baseline: ${ver.baseline.errorRatePct.toFixed(1)}% (${ver.baseline.typos}/${ver.baseline.opportunities})
       </div>
     `;
   }
@@ -6389,19 +8092,55 @@
   }
 
   function renderWeaknessUI() {
+    syncPatternControlButtons();
     const evalRes = getActiveWeaknessEval();
     const hasStats = hasAnyWeaknessStats(app.weaknessProfile);
     const activeSession = app.weaknessDrillSession;
     const ver = app.verificationResult;
     const catHtml = renderCategoryGridHtml(evalRes);
 
+    const manualCatKey =
+      app.selectedPatternCategory && SYNTAX_CATEGORY_SET.has(app.selectedPatternCategory)
+        ? app.selectedPatternCategory
+        : null;
+    const manualCatEntry = manualCatKey
+      ? evalRes.categories.find((c) => c.key === manualCatKey) || null
+      : null;
+    const activeFocusEntry = manualCatEntry || evalRes.recommendedEntry;
+    const langLabel = PATTERN_LANGUAGE_LABELS[app.patternLanguage] || 'TypeScript';
+    const depthLabel = app.patternDepth === 'deep' ? 'Deep' : 'Standard';
+
+    if (dom.dialogRecommendationReason) {
+      if (manualCatEntry) {
+        const recNote = evalRes.recommendedEntry
+          ? ` (overriding recommended ${evalRes.recommendedEntry.label})`
+          : ' (manual practice — baseline below comparison gate)';
+        dom.dialogRecommendationReason.textContent = `Selected: ${manualCatEntry.label}${recNote}`;
+      } else if (evalRes.recommendedEntry) {
+        dom.dialogRecommendationReason.textContent =
+          `Highest error rate (${evalRes.recommendedEntry.errorRatePct.toFixed(1)}%) with >=${MIN_RECOMMEND_OPPORTUNITIES} opportunities`;
+      } else {
+        dom.dialogRecommendationReason.textContent =
+          `Recommendation gate: >=${MIN_RECOMMEND_OPPORTUNITIES} opportunities & >=${MIN_RECOMMEND_TYPOS} typos (or click any category to practice)`;
+      }
+    }
+    if (dom.resetPatternFocusBtn) {
+      dom.resetPatternFocusBtn.hidden = !Boolean(manualCatEntry);
+    }
+
     const recSummaryHtml = activeSession
       ? activeSession.stepIndex >= 3
-        ? `Drill complete (3/3) for <strong>${escapeHtml(activeSession.label)} (${escapeHtml(activeSession.symbols)})</strong> — run the Separate Check Line to compare against baseline.`
-        : `Active <strong>${escapeHtml(activeSession.label)} (${escapeHtml(activeSession.symbols)})</strong> drill — Line ${activeSession.stepIndex}/3 complete. Continue to Line ${activeSession.stepIndex + 1}/3.`
-      : evalRes.recommendedEntry
-        ? `Top weakness: <strong>${escapeHtml(evalRes.recommendedEntry.label)} (${escapeHtml(evalRes.recommendedEntry.symbols)})</strong> at ${evalRes.recommendedEntry.typos}/${evalRes.recommendedEntry.opportunities} (${evalRes.recommendedEntry.errorRatePct.toFixed(1)}%). Ready for 3 targeted drill lines + 1 Separate Check Line.`
-        : escapeHtml(evalRes.withheldReason);
+        ? `Drill complete (3/3) for <strong>${escapeHtml(activeSession.label)} (${escapeHtml(activeSession.symbols)})</strong> · ${escapeHtml(activeSession.languageLabel || langLabel)} — run the Separate Check Line to compare against baseline.`
+        : `Active <strong>${escapeHtml(activeSession.label)} (${escapeHtml(activeSession.symbols)})</strong> drill (${escapeHtml(activeSession.languageLabel || langLabel)}) — Line ${activeSession.stepIndex}/3 complete. Continue to Line ${activeSession.stepIndex + 1}/3.`
+      : manualCatEntry
+        ? `Selected focus: <strong>${escapeHtml(manualCatEntry.label)} (${escapeHtml(manualCatEntry.symbols)})</strong> · ${escapeHtml(langLabel)} (${escapeHtml(depthLabel)}). ${
+            manualCatEntry.eligible
+              ? `Baseline ${manualCatEntry.typos}/${manualCatEntry.opportunities} (${manualCatEntry.errorRatePct.toFixed(1)}%). Ready for 3 targeted drill lines + 1 Separate Check Line.`
+              : `Practice mode (${manualCatEntry.typos}/${manualCatEntry.opportunities} in baseline — comparison stays withheld until baseline has >=${MIN_RECOMMEND_OPPORTUNITIES} opps & >=${MIN_RECOMMEND_TYPOS} typos).`
+          }`
+        : evalRes.recommendedEntry
+          ? `Top weakness: <strong>${escapeHtml(evalRes.recommendedEntry.label)} (${escapeHtml(evalRes.recommendedEntry.symbols)})</strong> at ${evalRes.recommendedEntry.typos}/${evalRes.recommendedEntry.opportunities} (${evalRes.recommendedEntry.errorRatePct.toFixed(1)}%) · ${escapeHtml(langLabel)} (${escapeHtml(depthLabel)}). Ready for 3 targeted drill lines + 1 Separate Check Line.`
+          : escapeHtml(evalRes.withheldReason);
 
     const statusText = activeSession
       ? activeSession.stepIndex >= 3
@@ -6409,9 +8148,11 @@
         : `Step ${activeSession.stepIndex + 1}/4 · Drill`
       : ver && ver.comparable
         ? `Check Line: ${ver.outcomeLabel}`
-        : evalRes.recommendedEntry
-          ? `Focus: ${evalRes.recommendedEntry.label}`
-          : 'Sample withheld';
+        : ver && ver.status === 'multi_char_withheld'
+          ? 'Check withheld'
+          : activeFocusEntry
+            ? `Focus: ${activeFocusEntry.label}`
+            : 'Sample withheld';
 
     const statusToneClass =
       ver && ver.comparable
@@ -6420,18 +8161,22 @@
           : ver.outcome === 'worse'
             ? 'is-warn'
             : ''
-        : evalRes.recommendedEntry || activeSession
-          ? 'is-ready'
-          : '';
+        : ver && ver.status === 'multi_char_withheld'
+          ? 'is-warn'
+          : activeFocusEntry || activeSession
+            ? 'is-ready'
+            : '';
 
     const drillBtnLabel = activeSession
       ? activeSession.stepIndex >= 3
         ? 'Start Separate Check Line (4/4)'
         : `Continue Drill (${activeSession.stepIndex + 1}/3)`
-      : evalRes.recommendedEntry
-        ? `Drill ${evalRes.recommendedEntry.label} (3 + Check Line)`
+      : activeFocusEntry
+        ? manualCatEntry && !manualCatEntry.eligible
+          ? `Practice ${manualCatEntry.label} (3 + Check Line)`
+          : `Drill ${activeFocusEntry.label} (3 + Check Line)`
         : 'Need >=3 opps & >=2 typos';
-    const canStartDrill = Boolean(activeSession || evalRes.recommendedEntry);
+    const canStartDrill = Boolean(activeSession || activeFocusEntry);
 
     // 1. Replay Weakness Card (hidden on pure untouched offline preview)
     const showReplayCard = Boolean(
@@ -6477,13 +8222,33 @@
         dom.dialogVerificationBox.hidden = true;
       }
     }
+
+    const trendTargetCat =
+      (ver && ver.category) ||
+      (activeSession && activeSession.category) ||
+      (activeFocusEntry && activeFocusEntry.key) ||
+      SYNTAX_CATEGORY_KEYS.find(
+        (k) => Array.isArray(app.patternProgression.checkRuns[k]) && app.patternProgression.checkRuns[k].length >= 2
+      ) ||
+      null;
+    renderPatternTrendSparkline(trendTargetCat, dom.replayTrendSparkline);
+    renderPatternTrendSparkline(trendTargetCat, dom.dialogTrendSparkline);
+
     if (dom.dialogDrillPreview) {
-      const targetCat = activeSession ? activeSession.category : evalRes.recommendedCategory;
+      const targetCat = activeSession
+        ? activeSession.category
+        : activeFocusEntry
+          ? activeFocusEntry.key
+          : null;
       if (targetCat) {
+        const nextCheckIdx = getNextCheckIndexFor(targetCat, app.patternLanguage, app.patternDepth);
         const previewPack =
           activeSession && activeSession.pack
             ? activeSession.pack
             : generateSyntaxDrillPack(targetCat, {
+                language: app.patternLanguage,
+                depth: app.patternDepth,
+                checkIndex: nextCheckIdx,
                 excludeTexts: app.seenPassageTexts,
                 seed: app.patternSeed,
               });
@@ -6491,7 +8256,7 @@
           dom.dialogDrillPreview.hidden = false;
           dom.dialogDrillPreview.innerHTML = [
             ...previewPack.drillLines.map((line) => `<li>${escapeHtml(line)}</li>`),
-            '<li class="is-unseen-mask">Separate Check Line (revealed only at Step 4)</li>',
+            `<li class="is-unseen-mask">Separate Check Line #${nextCheckIdx + 1} · ${escapeHtml(previewPack.languageLabel)} (${escapeHtml(previewPack.depth)}) — revealed at Step 4</li>`,
           ].join('');
         } else {
           dom.dialogDrillPreview.hidden = true;
@@ -6517,6 +8282,9 @@
     }
 
     syncPatternErrorBanners();
+    if (app.state === 'replay' && app.replayModel) {
+      renderProofPanel(app.replayModel);
+    }
     syncSessionControlButtons();
   }
 
@@ -6555,7 +8323,7 @@
     resetFreshSprint({ keepDrill: true, keepWeaknessDrill: true });
     showToast(
       isUnseen
-        ? `Separate Check Line (${session.label}) ready — complete 100% to compare against baseline`
+        ? `Separate Check Line (${session.label} · ${session.languageLabel || 'TypeScript'}) ready — type single keystrokes to compare`
         : `${session.label} targeted drill line ${session.stepIndex + 1}/3 ready`
     );
   }
@@ -6566,27 +8334,40 @@
       return;
     }
     const evalRes = getActiveWeaknessEval();
-    if (!evalRes.recommendedEntry) {
+    const manualCatKey =
+      app.selectedPatternCategory && SYNTAX_CATEGORY_SET.has(app.selectedPatternCategory)
+        ? app.selectedPatternCategory
+        : null;
+    const targetEntry = manualCatKey
+      ? evalRes.categories.find((c) => c.key === manualCatKey)
+      : evalRes.recommendedEntry;
+    if (!targetEntry) {
       showToast(evalRes.withheldReason);
       return;
     }
-    const cat = evalRes.recommendedEntry.key;
+    const cat = targetEntry.key;
+    const checkIndex = getNextCheckIndexFor(cat, app.patternLanguage, app.patternDepth);
     const pack = generateSyntaxDrillPack(cat, {
+      language: app.patternLanguage,
+      depth: app.patternDepth,
+      checkIndex,
       excludeTexts: app.seenPassageTexts,
       seed: app.patternSeed,
     });
     if (!pack) return;
     app.patternSeed += 1;
 
-    // Always use the exact eligible baseline that passed the minimum-sample recommendation gate
     const baselineStats = {
-      opportunities: evalRes.recommendedEntry.opportunities,
-      typos: evalRes.recommendedEntry.typos,
+      opportunities: targetEntry.opportunities,
+      typos: targetEntry.typos,
     };
 
     app.verificationResult = null;
     const session = {
       category: cat,
+      language: pack.language,
+      languageLabel: pack.languageLabel,
+      depth: pack.depth,
       label: pack.label,
       symbols: pack.symbols,
       baselineStats,
@@ -6601,8 +8382,16 @@
     launchWeaknessDrillStep(session);
   }
 
+  function retryVerificationCheckLine() {
+    if (app.weaknessDrillSession && app.weaknessDrillSession.pack) {
+      launchWeaknessDrillStep({ ...app.weaknessDrillSession, stepIndex: 3 });
+      return;
+    }
+    startOrContinueWeaknessDrill();
+  }
+
   function exportPatternProfileJson() {
-    const payload = buildPatternExportPayload(app.weaknessProfile);
+    const payload = buildPatternExportPayload(app.weaknessProfile, app.patternProgression);
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
       type: 'application/json',
     });
@@ -6612,7 +8401,7 @@
     a.download = 'keycadence-syntax-patterns.json';
     a.click();
     URL.revokeObjectURL(url);
-    showToast('Exported strict pattern-only JSON (counts only — 0 code, keys, or biometrics)');
+    showToast('Exported strict pattern-only JSON (counts & cursor only — 0 code, keys, or biometrics)');
     return true;
   }
 
@@ -6630,23 +8419,32 @@
     // Replace active baseline cleanly (clear same-session counts so re-importing an export never doubles counts)
     app.sessionBaselineProfile = createEmptyPatternProfile();
     app.importedPatternBaseline = clonePatternProfile(res.profile);
-    app.patternImportStatus = hadActiveBaseline
-      ? 'Replaced current baseline with imported pattern counts'
-      : 'Imported baseline from pattern JSON';
+    app.patternProgression = cloneProgression(res.progression);
+    app.selectedPatternCategory = null;
     recomputeWeaknessProfile();
     app.weaknessDrillSession = null;
     app.verificationResult = null;
-    renderWeaknessUI();
-    showToast(
-      hadActiveBaseline
+
+    const evalRes = getActiveWeaknessEval();
+    if (evalRes.recommendedEntry) {
+      app.patternImportStatus = hadActiveBaseline
         ? 'Replaced current baseline with imported pattern counts — ready for 3 targeted drill lines + Separate Check Line'
-        : 'Pattern profile imported into RAM — ready for 3 targeted drill lines + Separate Check Line'
-    );
+        : 'Imported baseline from pattern JSON — ready for 3 targeted drill lines + Separate Check Line';
+    } else {
+      const shortfall = formatPatternShortfall(evalRes);
+      app.patternImportStatus = hadActiveBaseline
+        ? `Replaced current baseline · ${shortfall}`
+        : `Imported baseline · ${shortfall}`;
+    }
+
+    renderWeaknessUI();
+    showToast(app.patternImportStatus);
     return true;
   }
 
   function openPatternDialog() {
     if (!dom.patternDialog) return;
+    closeOtherDialogs(dom.patternDialog);
     renderWeaknessUI();
     if (!dom.patternDialog.open && typeof dom.patternDialog.showModal === 'function') {
       dom.patternDialog.showModal();
@@ -7076,9 +8874,13 @@
           const exX = xOf(ex.t);
           const bVal = model.evalBreath(ex.t);
           const exY = yBreath(bVal !== null ? bVal : -0.4);
+          const exhaleLbl = compact
+            ? `Exhale · ${ex.t.toFixed(1)}s`
+            : `Exhale reset · ${ex.t.toFixed(1)}s`;
+          const exhalePad = compact ? 96 : 138;
           parts.push(
             `<polygon class="replay-clickable" data-jump-time="${ex.t.toFixed(1)}" points="${exX.toFixed(1)},${(exY - 5).toFixed(1)} ${(exX + 5).toFixed(1)},${exY.toFixed(1)} ${exX.toFixed(1)},${(exY + 5).toFixed(1)} ${(exX - 5).toFixed(1)},${exY.toFixed(1)}" fill="${pal.calm}" />`,
-            `<text class="replay-exhale-label" x="${Math.min(viewW - padR - 95, exX + 9).toFixed(1)}" y="${(exY + 3).toFixed(1)}">Exhale reset · ${ex.t.toFixed(1)}s</text>`
+            `<text class="replay-exhale-label" x="${Math.max(padL + 4, Math.min(viewW - padR - exhalePad, exX + 9)).toFixed(1)}" y="${(exY + 3).toFixed(1)}">${exhaleLbl}</text>`
           );
         });
       } else {
@@ -7412,10 +9214,62 @@
   }
 
   /* ========================================================================
-     Custom Paste Dialog (RAM-only, Modern Web Guidance closedby fallback)
+     Custom Paste & git diff Line Picker Dialog (RAM-only)
      ======================================================================== */
+  function setCustomFormatMode(fmt) {
+    app.customFormat = fmt === 'code' ? 'code' : 'prose';
+    if (dom.customFmtProse) dom.customFmtProse.classList.toggle('is-active', app.customFormat === 'prose');
+    if (dom.customFmtCode) dom.customFmtCode.classList.toggle('is-active', app.customFormat === 'code');
+    updateCustomPasteCounter();
+  }
+
+  function renderCustomLinePicker() {
+    if (!dom.customLinePicker || !dom.customLineList) return;
+    const parsed = app.customParsed;
+    const showPicker = Boolean(
+      parsed &&
+        parsed.lines.length > 0 &&
+        (parsed.isGitDiff || (app.customFormat === 'code' && parsed.lines.length >= 2))
+    );
+    dom.customLinePicker.hidden = !showPicker;
+    if (!showPicker) {
+      dom.customLineList.innerHTML = '';
+      return;
+    }
+
+    const selSet = new Set(app.customSelectedLineIndices);
+    if (dom.customPickerSummary) {
+      if (parsed.isGitDiff) {
+        dom.customPickerSummary.textContent =
+          `git diff parsed · ${parsed.addedCount} added (${parsed.strippedHeaderCount} headers, ${parsed.strippedDeletedCount} deleted stripped) · ${selSet.size} selected`;
+      } else {
+        dom.customPickerSummary.textContent =
+          `${parsed.lines.length} code lines (tabs normalized) · ${selSet.size} selected`;
+      }
+    }
+    if (dom.customSelectAllLinesBtn) {
+      const allSelected = selSet.size === parsed.lines.length;
+      dom.customSelectAllLinesBtn.textContent = allSelected ? 'Pick first 3' : 'Use all lines';
+    }
+
+    dom.customLineList.innerHTML = parsed.lines
+      .map((line) => {
+        const active = selSet.has(line.index);
+        const tag = line.sourceType === 'added' ? '+' : ' ';
+        return `
+          <button type="button" class="custom-line-row${active ? ' is-selected' : ''}" data-line-index="${line.index}" aria-pressed="${String(active)}">
+            <span class="custom-line-num">L${line.lineNumber}</span>
+            <span class="custom-line-tag${line.sourceType === 'added' ? ' is-added' : ''}">${tag}</span>
+            <span class="custom-line-code">${escapeHtml(line.text)}</span>
+          </button>
+        `;
+      })
+      .join('');
+  }
+
   function openCustomPasteModal() {
     if (!dom.customPasteDialog) return;
+    closeOtherDialogs(dom.customPasteDialog);
     if (dom.customTextInput) {
       dom.customTextInput.value = app.customText || '';
       updateCustomPasteCounter();
@@ -7428,20 +9282,61 @@
 
   function updateCustomPasteCounter() {
     if (!dom.customTextInput) return;
-    const len = dom.customTextInput.value.trim().length;
-    if (dom.customCharCount) dom.customCharCount.textContent = `${len} / 1200 chars`;
-    if (dom.applyCustomBtn) dom.applyCustomBtn.disabled = len < 8;
+    const rawVal = dom.customTextInput.value || '';
+    const parsed = parsePastedCodeOrDiff(rawVal);
+    if (parsed.isGitDiff && app.customFormat !== 'code') {
+      app.customFormat = 'code';
+      if (dom.customFmtProse) dom.customFmtProse.classList.remove('is-active');
+      if (dom.customFmtCode) dom.customFmtCode.classList.add('is-active');
+    }
+    app.customParsed = parsed;
+    app.customSelectedLineIndices = [...parsed.defaultSelectedIndices];
+    renderCustomLinePicker();
+
+    let effectiveLen = rawVal.trim().length;
+    if (app.customFormat === 'code' && parsed.lines.length > 0) {
+      effectiveLen = buildSelectedCustomCodeText(parsed, app.customSelectedLineIndices).text.length;
+    }
+    if (dom.customCharCount) dom.customCharCount.textContent = `${effectiveLen} / 1200 chars`;
+    if (dom.applyCustomBtn) dom.applyCustomBtn.disabled = effectiveLen < 8;
+  }
+
+  function loadCustomExample(langKey) {
+    const sample = CUSTOM_CODE_EXAMPLES[langKey];
+    if (!sample || !dom.customTextInput) return;
+    app.customFormat = 'code';
+    if (dom.customFmtProse) dom.customFmtProse.classList.remove('is-active');
+    if (dom.customFmtCode) dom.customFmtCode.classList.add('is-active');
+    dom.customTextInput.value = sample;
+    updateCustomPasteCounter();
+    showToast(`Loaded ${PATTERN_LANGUAGE_LABELS[langKey] || langKey} example in RAM`);
   }
 
   function applyCustomPaste() {
     if (!dom.customTextInput) return;
     let raw = dom.customTextInput.value.replace(/\r\n?/g, '\n').trim();
     if (raw.length < 8) return;
-    if (app.customFormat === 'prose') {
-      raw = raw.replace(/\s+/g, ' ');
+    const parsed = app.customParsed || parsePastedCodeOrDiff(dom.customTextInput.value);
+    if (parsed.isGitDiff && app.customFormat !== 'code') {
+      app.customFormat = 'code';
     }
+    let finalText = raw;
+    let lineMeta = [];
+    if (app.customFormat === 'prose') {
+      finalText = raw.replace(/\s+/g, ' ').slice(0, 1200);
+    } else {
+      const built = buildSelectedCustomCodeText(parsed, app.customSelectedLineIndices);
+      finalText = built.text;
+      lineMeta = built.lines.map((l) => ({
+        lineNumber: l.lineNumber,
+        leadingSpaces: l.leadingSpaces,
+        origColMap: l.origColMap,
+      }));
+    }
+    if (finalText.trim().length < 8) return;
     exitSamplePreviewMode();
-    app.customText = raw.slice(0, 1200);
+    app.customText = finalText;
+    app.customLineMeta = lineMeta;
     app.passageMode = 'custom';
     app.drillActive = false;
     app.weaknessDrillSession = null;
@@ -7451,7 +9346,11 @@
     }
     resetFreshSprint();
     syncSessionControlButtons();
-    showToast('Custom text loaded in RAM — start typing');
+    showToast(
+      parsed.isGitDiff
+        ? `Loaded ${lineMeta.length} diff ${lineMeta.length === 1 ? 'line' : 'lines'} in RAM — 0 false indent typos`
+        : 'Custom text loaded in RAM — start typing'
+    );
   }
 
   /* ========================================================================
@@ -7638,6 +9537,112 @@
     dom.drillPhraseBtn.addEventListener('click', startRoughPhraseDrill);
   }
 
+  if (dom.jumpOverlapBtn) {
+    dom.jumpOverlapBtn.addEventListener('click', () => {
+      if (app.state !== 'replay') return;
+      const model = getActiveReplayModel();
+      const t = model && model.timingSequence ? model.timingSequence.primaryFirstTypoSec : null;
+      if (typeof t === 'number' && Number.isFinite(t)) {
+        stopReplayPlayback();
+        app.scrubTimeSec = Math.max(0, t);
+        updateReplayScrubberPosition(model);
+        if (dom.replayCanvasWrap && typeof dom.replayCanvasWrap.focus === 'function') {
+          dom.replayCanvasWrap.focus();
+        }
+        const tag = model.timingSequence.primaryClearanceTag || 'Hold active';
+        showToast(`Jumped to breath-hold overlap at ${t.toFixed(1)}s (${tag})`);
+      }
+    });
+  }
+
+  if (dom.proofRetryCheckBtn) {
+    dom.proofRetryCheckBtn.addEventListener('click', retryVerificationCheckLine);
+  }
+
+  const wireVerdictRetryDelegation = (boxEl) => {
+    if (!boxEl) return;
+    boxEl.addEventListener('click', (e) => {
+      const btn =
+        e && e.target && typeof e.target.closest === 'function'
+          ? e.target.closest('[data-action="retry-check-line"]')
+          : e && e.target && typeof e.target.getAttribute === 'function' && e.target.getAttribute('data-action') === 'retry-check-line'
+            ? e.target
+            : null;
+      if (btn) retryVerificationCheckLine();
+    });
+  };
+  wireVerdictRetryDelegation(dom.weaknessVerdictBox);
+  wireVerdictRetryDelegation(dom.dialogVerificationBox);
+
+  const wireCategorySelectDelegation = (gridEl) => {
+    if (!gridEl) return;
+    gridEl.addEventListener('click', (e) => {
+      const cell =
+        e && e.target && typeof e.target.closest === 'function'
+          ? e.target.closest('[data-select-category]')
+          : e && e.target && typeof e.target.getAttribute === 'function' && e.target.getAttribute('data-select-category')
+            ? e.target
+            : null;
+      if (!cell) return;
+      const catKey =
+        (cell.dataset && cell.dataset.selectCategory) ||
+        (typeof cell.getAttribute === 'function' ? cell.getAttribute('data-select-category') : null);
+      if (catKey && SYNTAX_CATEGORY_SET.has(catKey)) {
+        app.selectedPatternCategory = catKey;
+        app.weaknessDrillSession = null;
+        renderWeaknessUI();
+      }
+    });
+  };
+  wireCategorySelectDelegation(dom.dialogCategoryGrid);
+  wireCategorySelectDelegation(dom.weaknessCategoryGrid);
+
+  for (const [lang, btn] of [
+    ['typescript', dom.patLangTsBtn],
+    ['python', dom.patLangPyBtn],
+    ['rust', dom.patLangRsBtn],
+    ['sql', dom.patLangSqlBtn],
+  ]) {
+    if (btn) {
+      btn.addEventListener('click', () => {
+        app.patternLanguage = lang;
+        app.weaknessDrillSession = null;
+        renderWeaknessUI();
+      });
+    }
+  }
+  for (const [dep, btn] of [
+    ['standard', dom.patDepthStdBtn],
+    ['deep', dom.patDepthDeepBtn],
+  ]) {
+    if (btn) {
+      btn.addEventListener('click', () => {
+        app.patternDepth = dep;
+        app.weaknessDrillSession = null;
+        renderWeaknessUI();
+      });
+    }
+  }
+  if (dom.resetPatternFocusBtn) {
+    dom.resetPatternFocusBtn.addEventListener('click', () => {
+      app.selectedPatternCategory = null;
+      app.weaknessDrillSession = null;
+      renderWeaknessUI();
+    });
+  }
+
+  for (const [sec, btn] of [
+    [4, dom.breathThresh4Btn],
+    [6, dom.breathThresh6Btn],
+    [8, dom.breathThresh8Btn],
+  ]) {
+    if (btn) {
+      btn.addEventListener('click', () => {
+        setBreathHoldThreshold(sec);
+      });
+    }
+  }
+
   if (dom.topNewSprintBtn) {
     dom.topNewSprintBtn.addEventListener('click', () => {
       advanceToNextPassage();
@@ -7660,18 +9665,65 @@
     });
   }
 
-  // Custom Paste Dialog handlers
+  // Custom Paste & git diff Line Picker handlers
   if (dom.customTextInput) {
     dom.customTextInput.addEventListener('input', updateCustomPasteCounter);
   }
   if (dom.customFmtProse && dom.customFmtCode) {
-    const setFmt = (fmt) => {
-      app.customFormat = fmt === 'code' ? 'code' : 'prose';
-      dom.customFmtProse.classList.toggle('is-active', app.customFormat === 'prose');
-      dom.customFmtCode.classList.toggle('is-active', app.customFormat === 'code');
-    };
-    dom.customFmtProse.addEventListener('click', () => setFmt('prose'));
-    dom.customFmtCode.addEventListener('click', () => setFmt('code'));
+    dom.customFmtProse.addEventListener('click', () => setCustomFormatMode('prose'));
+    dom.customFmtCode.addEventListener('click', () => setCustomFormatMode('code'));
+  }
+  for (const [langKey, btn] of [
+    ['typescript', dom.customExTsBtn],
+    ['python', dom.customExPyBtn],
+    ['rust', dom.customExRsBtn],
+    ['sql', dom.customExSqlBtn],
+  ]) {
+    if (btn) btn.addEventListener('click', () => loadCustomExample(langKey));
+  }
+  if (dom.customSelectAllLinesBtn) {
+    dom.customSelectAllLinesBtn.addEventListener('click', () => {
+      if (!app.customParsed || !app.customParsed.lines.length) return;
+      const allCount = app.customParsed.lines.length;
+      if (app.customSelectedLineIndices.length === allCount) {
+        app.customSelectedLineIndices = app.customParsed.lines.slice(0, Math.min(3, allCount)).map((l) => l.index);
+      } else {
+        app.customSelectedLineIndices = app.customParsed.lines.map((l) => l.index);
+      }
+      renderCustomLinePicker();
+      const built = buildSelectedCustomCodeText(app.customParsed, app.customSelectedLineIndices);
+      if (dom.customCharCount) dom.customCharCount.textContent = `${built.text.length} / 1200 chars`;
+      if (dom.applyCustomBtn) dom.applyCustomBtn.disabled = built.text.trim().length < 8;
+    });
+  }
+  if (dom.customLineList) {
+    dom.customLineList.addEventListener('click', (e) => {
+      const row =
+        e && e.target && typeof e.target.closest === 'function'
+          ? e.target.closest('[data-line-index]')
+          : e && e.target && typeof e.target.getAttribute === 'function' && e.target.getAttribute('data-line-index') !== null
+            ? e.target
+            : null;
+      if (!row || !app.customParsed) return;
+      const rawIdx = (row.dataset && row.dataset.lineIndex) || row.getAttribute('data-line-index');
+      const idx = parseInt(rawIdx, 10);
+      if (!Number.isInteger(idx)) return;
+      const sel = new Set(app.customSelectedLineIndices);
+      if (sel.has(idx)) {
+        if (sel.size > 1) sel.delete(idx);
+      } else {
+        if (sel.size >= 3 && app.customParsed.isGitDiff) {
+          const oldest = app.customSelectedLineIndices[0];
+          sel.delete(oldest);
+        }
+        sel.add(idx);
+      }
+      app.customSelectedLineIndices = [...sel].sort((a, b) => a - b);
+      renderCustomLinePicker();
+      const built = buildSelectedCustomCodeText(app.customParsed, app.customSelectedLineIndices);
+      if (dom.customCharCount) dom.customCharCount.textContent = `${built.text.length} / 1200 chars`;
+      if (dom.applyCustomBtn) dom.applyCustomBtn.disabled = built.text.trim().length < 8;
+    });
   }
   if (dom.applyCustomBtn) dom.applyCustomBtn.addEventListener('click', applyCustomPaste);
   if (dom.closeCustomBtn) dom.closeCustomBtn.addEventListener('click', () => dom.customPasteDialog.close());
@@ -7703,7 +9755,9 @@
   }
 
   function openConsentModal() {
+    closeOtherDialogs(dom.consentDialog);
     dom.consentCheck.checked = false;
+    syncBreathThresholdUI();
     updateModalControls();
     if (!dom.consentDialog.open) {
       dom.consentDialog.showModal();
@@ -7915,6 +9969,7 @@
   function bootstrap() {
     applyTheme(app.theme, false);
     syncModeTabUI();
+    syncBreathThresholdUI();
 
     if (previewMode) {
       app.samplePreviewActive = true;

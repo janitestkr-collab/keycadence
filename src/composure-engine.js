@@ -31,6 +31,7 @@ const UNUSABLE_FRAMING_CODES = Object.freeze([1, 2, 5, 6]);
 // while surfacing immediate gentle FPS guidance so single-frame scheduler jitter never resets breathing lock.
 const SUSTAINED_LOW_FPS_CODE = 11;
 const DEFAULT_LOW_FPS_REVOKE_MS = 1500;
+const ALLOWED_BREATH_HOLD_THRESHOLDS = Object.freeze([4, 6, 8]);
 
 function mapValidationCode(code, fps = null) {
   const entry = VALIDATION_GUIDANCE[code] || {
@@ -141,6 +142,19 @@ class ComposureEngine {
     this.maxBlinkSampleGapSec = options.maxBlinkSampleGapSec ?? 2.5;
 
     this.resetAll(options.nowMs ?? Date.now());
+  }
+
+  setBreathHoldThresholdSec(sec) {
+    const num = Number(sec);
+    if (!Number.isFinite(num) || !ALLOWED_BREATH_HOLD_THRESHOLDS.includes(num)) {
+      return {
+        ok: false,
+        breathHoldThresholdSec: this.breathHoldThresholdSec,
+        error: `Breath-hold threshold must be one of ${ALLOWED_BREATH_HOLD_THRESHOLDS.join(', ')} seconds.`,
+      };
+    }
+    this.breathHoldThresholdSec = num;
+    return { ok: true, breathHoldThresholdSec: this.breathHoldThresholdSec };
   }
 
   resetAll(nowMs = Date.now()) {
@@ -1255,7 +1269,8 @@ class ComposureEngine {
         this.pulseDeltaBpm !== null &&
         this.pulseDeltaBpm >= this.pulseDeltaThresholdBpm;
       const breathHeldFull = this.breathStable && this.rawBreathHoldSec >= this.breathHoldThresholdSec;
-      const breathHeldEarly = this.breathStable && this.rawBreathHoldSec >= 3.0;
+      const breathHeldEarly =
+        this.breathStable && this.rawBreathHoldSec >= Math.min(3.0, this.breathHoldThresholdSec * 0.5);
 
       if (breathHeldFull) {
         this.state = 'tension';
@@ -1936,6 +1951,7 @@ class ComposureEngine {
       maxContinuousBlinkObsSec,
       breathValidCoverageSec,
       breathValidCoverageRatio,
+      breathHoldThresholdSec: this.breathHoldThresholdSec,
       timingSequenceLeadSec: leadTimeSec,
       timingSequence,
       sdkTelemetry: cameraUsed ? { ...this.sdkTelemetry } : null,
@@ -2027,6 +2043,7 @@ class ComposureEngine {
             : null,
       framing: { ...this.framing },
       fps: this.fps ? Math.round(this.fps) : null,
+      breathHoldThresholdSec: this.breathHoldThresholdSec,
       calibration: {
         isCalibrating: this.cameraActive && this.state === 'calibrating',
         pulseStable: this.pulseStable,
@@ -2075,5 +2092,6 @@ module.exports = {
   UNUSABLE_FRAMING_CODES,
   SUSTAINED_LOW_FPS_CODE,
   DEFAULT_LOW_FPS_REVOKE_MS,
+  ALLOWED_BREATH_HOLD_THRESHOLDS,
   mapValidationCode,
 };

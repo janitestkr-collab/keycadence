@@ -250,7 +250,7 @@
             <!-- Single-Line Telemetry Whisper Directly Above Passage -->
             <div class="telemetry-whisper" id="topWhisper" aria-live="polite">
               <div class="whisper-metrics">
-                <span class="whisper-item" id="wpmCluster"><strong id="liveWpm">0</strong> <span class="whisper-unit">WPM</span></span>
+                <span class="whisper-item" id="wpmCluster"><strong id="liveWpm">0</strong> <span class="whisper-unit" id="liveWpmUnit">WPM</span></span>
                 <span class="whisper-zen-tag" id="zenModeTag" hidden>Zen · Untimed</span>
                 <span class="whisper-sep" aria-hidden="true">·</span>
                 <span class="whisper-item"><strong id="liveAcc">100.0%</strong> <span class="whisper-unit">acc</span></span>
@@ -476,6 +476,13 @@
                     </svg>
                     <span id="drillPhraseBtnLabel">Drill Rough Phrase</span>
                   </button>
+                  <button type="button" class="btn-secondary-studio" id="jumpOverlapBtn" hidden>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.8" />
+                      <path d="M12 8V12L15 14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <span id="jumpOverlapBtnLabel">Jump to Overlap</span>
+                  </button>
                   <button type="button" class="btn-primary-studio" id="replayNewSprintBtn">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                       <path d="M5 12H19M13.5 6.5L19 12L13.5 17.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
@@ -532,6 +539,26 @@
             </div>
           </div>
 
+          <!-- Separated 3-Column Proof Panel (Same-Line vs Unseen Check vs Multi-Session) -->
+          <section class="proof-panel" id="proofPanel" aria-label="Three-layer typing verification proof" hidden>
+            <div class="proof-col" id="proofColSameLine">
+              <div class="proof-col-kicker">1 · SAME-LINE RETRY</div>
+              <div class="proof-col-value" id="proofSameLineVal">Not run yet</div>
+              <p class="proof-col-meta" id="proofSameLineMeta">Exact span memory check on the same line</p>
+            </div>
+            <div class="proof-col" id="proofColCheckLine">
+              <div class="proof-col-kicker">2 · UNSEEN CHECK LINE</div>
+              <div class="proof-col-value" id="proofCheckLineVal">Pending check line</div>
+              <p class="proof-col-meta" id="proofCheckLineMeta">Run 3 targeted drills + 1 Separate Check Line in Patterns</p>
+              <button type="button" class="proof-inline-btn" id="proofRetryCheckBtn" hidden>Run Check Line Again</button>
+            </div>
+            <div class="proof-col" id="proofColMultiSession">
+              <div class="proof-col-kicker">3 · MULTI-SESSION RETURN</div>
+              <div class="proof-col-value" id="proofMultiSessionVal">0 check runs logged</div>
+              <p class="proof-col-meta" id="proofMultiSessionMeta">Non-repeating check cursor · 0 code saved</p>
+            </div>
+          </section>
+
           <!-- Personal Syntax Weakness & Return-Tomorrow Drill Card (RAM only) -->
           <section class="weakness-card" id="weaknessCard" aria-label="Personal syntax weakness analysis" hidden>
             <div class="weakness-head">
@@ -545,6 +572,7 @@
             </div>
 
             <div class="weakness-verdict-box" id="weaknessVerdictBox" hidden></div>
+            <div class="pattern-trend-box" id="replayTrendSparkline" hidden></div>
             <p class="pattern-import-status" id="replayPatternImportStatus" role="status" hidden></p>
             <div class="camera-error-banner weakness-error-banner" id="replayPatternError" role="alert" hidden>
               <span class="camera-error-text" id="replayPatternErrorText"></span>
@@ -571,7 +599,7 @@
                 </svg>
                 <span>Import Pattern JSON</span>
               </button>
-              <span class="weakness-privacy-note">Schema v1 counts only · 0 code, keys, timestamps, or biometrics</span>
+              <span class="weakness-privacy-note">Schema v1 counts (+ optional integer progression) · 0 code, keys, timestamps, or biometrics</span>
             </div>
           </section>
 
@@ -708,6 +736,30 @@
         </li>
       </ul>
 
+      <div class="consent-settings-block" id="liveSettingsBlock">
+        <div class="consent-setting-row">
+          <div class="consent-setting-label">
+            <strong>Breath-Hold Sensitivity</strong>
+            <span>Cue trigger threshold (RAM only · 0 disk write)</span>
+          </div>
+          <div class="breath-thresh-group" id="breathThresholdGroup" role="group" aria-label="Breath-hold cue threshold">
+            <button type="button" class="thresh-btn" id="breathThresh4Btn" data-breath-threshold="4" aria-pressed="false">4s Sensitive</button>
+            <button type="button" class="thresh-btn is-active" id="breathThresh6Btn" data-breath-threshold="6" aria-pressed="true">6s Default</button>
+            <button type="button" class="thresh-btn" id="breathThresh8Btn" data-breath-threshold="8" aria-pressed="false">8s Deep Focus</button>
+          </div>
+        </div>
+
+        <div class="readiness-panel" id="liveReadinessPanel" aria-live="polite">
+          <div class="readiness-specs">
+            <span class="readiness-dot" id="liveReadinessDot" aria-hidden="true"></span>
+            <span id="liveReadinessSpec">640×480 · 30 fps target · 30s breath warmup · 300s session limit</span>
+          </div>
+          <div class="readiness-status" id="liveReadinessStatus">
+            Keyboard-only · Breath Unmeasured · Exhale auto-clear vs Manual clear (Shift+Space)
+          </div>
+        </div>
+      </div>
+
       <label class="consent-checkbox">
         <input type="checkbox" id="consentCheck" autofocus />
         <span>I consent to local camera capture for this session and know <code>Esc</code> stops the camera anytime.</span>
@@ -749,7 +801,7 @@
       <div class="dialog-drag-handle" aria-hidden="true"></div>
       <div class="dialog-head">
         <div class="dialog-head-title">
-          <h1 class="dialog-title" id="customPasteTitle">Paste Custom Text or Code</h1>
+          <h1 class="dialog-title" id="customPasteTitle">Paste Code, git diff, or Text</h1>
         </div>
         <button type="button" class="dialog-close" id="closeCustomBtn" aria-label="Close custom paste dialog">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -759,26 +811,43 @@
       </div>
 
       <p class="dialog-lead">
-        Paste any paragraph, pull-request snippet, or speech draft to practice locally. Text stays strictly in transient browser RAM (<code>rawTextStored: false</code>) and is never saved or transmitted.
+        Paste any paragraph, code snippet, or raw <code>git diff</code>. Headers and <code>-</code> deletions strip automatically, tabs normalize to spaces with auto-indent, and source stays strictly in RAM (<code>rawTextStored: false</code>).
       </p>
 
-      <div class="custom-format-row" role="group" aria-label="Custom text formatting">
-        <button type="button" class="custom-fmt-btn is-active" id="customFmtProse" data-custom-fmt="prose">Prose flow</button>
-        <button type="button" class="custom-fmt-btn" id="customFmtCode" data-custom-fmt="code">Preserve code lines</button>
+      <div class="custom-toolbar-row">
+        <div class="custom-format-row" role="group" aria-label="Custom text formatting">
+          <button type="button" class="custom-fmt-btn is-active" id="customFmtProse" data-custom-fmt="prose">Prose flow</button>
+          <button type="button" class="custom-fmt-btn" id="customFmtCode" data-custom-fmt="code">Code &amp; git diff</button>
+        </div>
+        <div class="custom-examples-row" role="group" aria-label="Load language example">
+          <span class="custom-examples-label">Examples:</span>
+          <button type="button" class="example-chip-btn" id="customExTsBtn" data-custom-example="typescript">TS diff</button>
+          <button type="button" class="example-chip-btn" id="customExPyBtn" data-custom-example="python">Python</button>
+          <button type="button" class="example-chip-btn" id="customExRsBtn" data-custom-example="rust">Rust</button>
+          <button type="button" class="example-chip-btn" id="customExSqlBtn" data-custom-example="sql">SQL</button>
+        </div>
       </div>
 
       <textarea
         class="custom-textarea"
         id="customTextInput"
         rows="6"
-        maxlength="1200"
-        placeholder="Paste 1–6 lines of prose or code here…"
+        maxlength="4000"
+        placeholder="Paste 1–6 lines of prose, indented code, or a raw git diff hunk here…"
         aria-label="Custom typing passage text"
       ></textarea>
 
+      <div class="custom-line-picker" id="customLinePicker" hidden>
+        <div class="custom-picker-head">
+          <span class="custom-picker-summary" id="customPickerSummary">Pick 1–3 lines to practice</span>
+          <button type="button" class="picker-toggle-all-btn" id="customSelectAllLinesBtn">Use all lines</button>
+        </div>
+        <div class="custom-line-list" id="customLineList" role="group" aria-label="Select lines to practice"></div>
+      </div>
+
       <div class="custom-meta-row">
         <span id="customCharCount">0 / 1200 chars</span>
-        <span>RAM only · stays across Restart until Clear Session Data</span>
+        <span id="customRamNote">RAM only · 0 false indent typos · cleared by Clear Session Data</span>
       </div>
 
       <div class="dialog-actions">
@@ -812,8 +881,21 @@
       </div>
 
       <p class="dialog-lead">
-        Tracks recurring typo categories and typing opportunities across completed sprints and Custom code in RAM. Export strict pattern counts and import them in a later session for 3 targeted drill lines plus a Separate Check Line (importing replaces the current baseline cleanly).
+        Tracks recurring syntax typos across completed runs in RAM. Pick language, nesting depth, or any category below, and export strict count-only Pattern JSON for non-repeating next-day drills (importing replaces the active baseline cleanly).
       </p>
+
+      <div class="pattern-controls-bar">
+        <div class="pattern-lang-group" role="group" aria-label="Drill language">
+          <button type="button" class="pat-ctrl-btn is-active" id="patLangTsBtn" data-pattern-lang="typescript" aria-pressed="true">TypeScript</button>
+          <button type="button" class="pat-ctrl-btn" id="patLangPyBtn" data-pattern-lang="python" aria-pressed="false">Python</button>
+          <button type="button" class="pat-ctrl-btn" id="patLangRsBtn" data-pattern-lang="rust" aria-pressed="false">Rust</button>
+          <button type="button" class="pat-ctrl-btn" id="patLangSqlBtn" data-pattern-lang="sql" aria-pressed="false">SQL</button>
+        </div>
+        <div class="pattern-depth-group" role="group" aria-label="Nesting depth">
+          <button type="button" class="pat-ctrl-btn is-active" id="patDepthStdBtn" data-pattern-depth="standard" aria-pressed="true">Standard</button>
+          <button type="button" class="pat-ctrl-btn" id="patDepthDeepBtn" data-pattern-depth="deep" aria-pressed="false">Deep</button>
+        </div>
+      </div>
 
       <div class="camera-error-banner consent-error-banner" id="patternErrorBanner" role="alert" hidden>
         <span class="camera-error-text" id="patternErrorBannerText"></span>
@@ -823,9 +905,15 @@
 
       <div class="weakness-verdict-box" id="dialogVerificationBox" hidden></div>
 
+      <div class="pattern-trend-box" id="dialogTrendSparkline" hidden></div>
+
       <div class="weakness-category-grid is-dialog" id="dialogCategoryGrid"></div>
 
       <div class="pattern-rec-box" id="dialogRecommendationBox">
+        <div class="pattern-rec-reason-row">
+          <span class="pattern-rec-reason" id="dialogRecommendationReason">Recommendation gate: >=3 opportunities &amp; >=2 typos</span>
+          <button type="button" class="picker-toggle-all-btn" id="resetPatternFocusBtn" hidden>Use recommended</button>
+        </div>
         <p class="weakness-recommendation" id="dialogRecommendationText">
           Need at least 3 opportunities and 2 typos in a category before recommending a drill.
         </p>
@@ -856,7 +944,7 @@
       <input type="file" id="patternFileInput" accept=".json,application/json" hidden />
 
       <p class="dialog-scope">
-        Strict pattern-only JSON (<code>schemaVersion: 1</code>): 0 source code · 0 raw keys · 0 char positions · 0 timestamps · 0 IDs · 0 biometrics.
+        Strict pattern-only JSON (<code>schemaVersion: 1</code> + optional integer-only progression): 0 source code · 0 raw keys · 0 char positions · 0 timestamps · 0 IDs · 0 biometrics · 0 auto disk writes.
       </p>
     </div>
   </dialog>

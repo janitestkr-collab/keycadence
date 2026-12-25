@@ -7,8 +7,8 @@ KeyCadence is a local-first desktop typing studio powered by the [Presage SmartS
 | Proof | Verified Result | Source |
 | --- | --- | --- |
 | **Live SmartSpectra Webcam Run** | **`4` typos** (last at **`34.76 s`**), first stable pulse lock at **`36.68 s`** (**`+1.92 s` later**, **`83.6 bpm`** baseline, `+2.1 bpm` peak delta), **`0.0 s`** stable breath in a **`24.32 fps`** actual-average run (`30 fps` target, `1,126` frames), **`enableTelemetry: false`** | Recorded seated webcam run (Dec 20, 2026) |
-| **Daily-Use Studio Scope** | **20** curated passages (`10` Prose + `10` TypeScript/Python/Rust/SQL) + **Custom Paste** (RAM only) + **Personal Syntax-Weakness Drills** (3 targeted drill lines + **Separate Check Line** + strict `schemaVersion: 1` pattern-only JSON) + **Paper / Obsidian** themes + **390px** mobile (`0px` overflow) | `public/passages.js`, `public/app.js` |
-| **Offline Verification Suite** | **`84 / 84`** automated tests passing (`0` failures, `0` skips, `0` API credits) | `npm test` (`Node.js v24.18.0`) |
+| **Daily-Use Studio Scope** | **20** curated passages (`10` Prose + `10` TypeScript/Python/Rust/SQL) + **Custom Code & `git diff` Line Picker** (strips headers/`-` lines, normalizes tabs & auto-indents with `0` false indent typos, RAM only) + **Multi-Language Syntax-Weakness Drills** (`4` languages × `2` nesting depths × `6` categories, non-repeating check lines, **3-Column Proof Panel**, strict `schemaVersion: 1` Pattern JSON + optional integer progression) + **Adaptive Breath-Hold Sensitivity (`4s / 6s / 8s`)** + **Paper / Obsidian** matte themes (`4` a11y modes) + **390px** mobile (`0px` overflow) | `public/passages.js`, `public/app.js`, `src/composure-engine.js` |
+| **Offline Verification Suite** | **`89 / 89`** automated tests passing (`0` failures, `0` skips, `0` API credits) | `npm test` (`Node.js v24.18.0`) |
 
 ---
 
@@ -22,11 +22,11 @@ cd keycadence
 npm run start:offline
 ```
 
-1. **Open `http://127.0.0.1:4317`** — pick **Prose**, **Code**, or **Custom**, choose **Passage / 45s / 60s / Zen**, and start typing on the first keypress (press **Enter** after 20+ characters to finish early).
-2. **Scrub or Play the 3-Lane Session Replay** — click **Play** (`Space`, `1×`/`2×`) or jump straight to any crimson typo dot or amber breath-hold band on one shared timeline.
-3. **Click `Drill Rough Phrase` or open `Patterns`** — isolate the exact rough span for a 100%-completed Attempt 2 comparison in RAM (speed/WPM is withheld across Replay headline, stat strip, timeline, history, and delta if multi-char synthetic input occurs), or review recurring syntax typo categories (`parentheses`, `braces`, `brackets`, `arrows_ops`, `colons_semicolons`, `quotes`), run **3 targeted drill lines + 1 Separate Check Line**, and optionally export/import strict pattern-only JSON (`schemaVersion: 1`, integer counts only—zero source code, keys, timestamps, IDs, or biometrics; importing replaces the active baseline cleanly so re-importing never doubles counts, and only the 3+1 pattern-drill attempts stay excluded from baseline export totals while normal sprints and same-line retries still update your session baseline). `Clear Session Data` wipes RAM runs, custom text, keystroke buffers, hidden replay elements, and pattern stats, and uses a monotonic `clearEpoch` guard to discard delayed sprint completions and pending async pattern-file reads from before the clear.
+1. **Open `http://127.0.0.1:4317`** — pick **Prose**, **Code**, or **Custom** (paste any paragraph, indented code snippet, or raw `git diff` — headers and `-` deletions strip automatically so you can pick **1–3 exact lines**, with tab normalization and auto-indent preventing false indentation typos while keeping native `Tab` focus non-trapping), choose **Passage / 45s / 60s / Zen**, and start typing on the first keypress (press **Enter** after 20+ characters to finish early).
+2. **Scrub or Play the 3-Lane Session Replay** — click **Play** (`Space`, `1×`/`2×`), click **Jump to Overlap** when a breath hold overlaps a typo (`Exhale auto-clear` vs `Manual clear` explicitly tagged), or jump straight to any crimson typo dot or amber breath-hold band on one shared timeline.
+3. **Review the 3-Column Proof Panel & open `Patterns`** — Replay separates **1 · Same-Line Retry** (100%-completed identical-span delta), **2 · Unseen Check Line** (`This check line` framing — withholding multi-char input from live WPM and from earning `Improved`, with a direct `Run Check Line Again` retry), and **3 · Multi-Session Return**. Inside **Patterns**, switch across **4 languages (`TypeScript`, `Python`, `Rust`, `SQL`)** and **2 nesting depths (`Standard` / `Deep`)**, pick any category directly or follow the top recommendation, inspect the multi-session trend sparkline (shown once `>= 2` check runs exist), and export/import strict backwards-compatible `schemaVersion: 1` Pattern JSON (integer category counts + optional integer-only `progression` with up to 5 check runs and non-repeating `nextCheckIndex` cursors — zero source code, keys, timestamps, IDs, biometrics, or auto disk writes; importing replaces the active baseline cleanly so re-importing never doubles counts, and only the 3+1 pattern-drill attempts stay excluded from baseline export totals). `Clear Session Data` wipes RAM runs, custom text, diff line pickers, keystroke buffers, hidden replay elements, pattern stats, and progression cursors, and uses a monotonic `clearEpoch` guard to discard delayed sprint completions and pending async pattern-file reads from before the clear.
 
-While the offline server is running, inspect offline **Sample Preview** states directly (offline synthetic replay preview — live engine runs when you type; camera controls stay disabled; starting any user-authored action such as **Try this line now (Keyboard)** or **Custom** exits Sample Preview cleanly and removes the preview badge):
+While the offline server is running, inspect offline **Sample Preview** states directly (offline synthetic replay preview — **Try this line with your keyboard. Camera stays off.** Starting any user-authored action such as **Try this line now (Keyboard)** or **Custom** exits Sample Preview cleanly and removes the preview badge):
 - Breath-hold aura & horizon: `http://127.0.0.1:4317/?preview=tension`
 - 3-Lane Obsidian/Paper Session Replay (`20.6s` hold start → `24.8s` bracket `(` typo [`4.2s` lead] → `26.2s` pulse peak [`+3.8 bpm`] → `26.8s` hold end [`6.2s` total hold] → `29.4s` exhale reset): `http://127.0.0.1:4317/?preview=replay`
 - Pre-flight baseline lock: `http://127.0.0.1:4317/?preview=calibrating`
@@ -60,9 +60,9 @@ Stop the offline server first. A desktop webcam and a Presage developer key are 
    # Add PRESAGE_API_KEY=... inside .env
    ```
 2. Launch `npm start` and open `http://127.0.0.1:4317`.
-3. Click **Enable Camera**, review the consent dialog, check the opt-in box, and select **Start Camera Session**.
-4. Center your face and shoulders inside the **Pre-Flight Alignment & Baseline Lock** strip (`12 s` pulse · `30 s` chest breath; zero numbers are fabricated before `stable: true`), or click **Type now (skip calibration)** to begin typing immediately while calibration finishes quietly.
-5. Press **Esc** or click **Stop Camera** anytime for bounded hardware release (`stopAsync()` + `destroy()`).
+3. Click **Enable Camera**, review the consent dialog (including **Personal Breath-Hold Sensitivity: `4s Sensitive / 6s Default / 8s Deep Focus`** in RAM and the **Live Webcam Pre-Flight Readiness** panel), check the opt-in box, and select **Start Camera Session**.
+4. Center your face and shoulders inside the **Pre-Flight Alignment & Baseline Lock** strip (`12 s` pulse · `30 s` chest breath; zero numbers are fabricated before `stable: true`), or click **Type now (skip calibration)** to begin typing immediately while calibration finishes quietly (gracefully falling back to **Keyboard-only · Breath Unmeasured** if breath signal is absent).
+5. Press **Esc** or click **Stop Camera** anytime to send a bounded `stopAsync()` + `destroy()` teardown request (live release awaits worker confirmation and surfaces an explicit error banner if teardown fails).
 
 ---
 
@@ -76,18 +76,20 @@ Webcam (640x480 @ 30fps target)
                                 breathingMetrics + cardioMetrics + faceMetrics,
                                 enableTelemetry: false, closed 5-code error allowlist,
                                 optional 160x90 mirrored loopback preview gated on visibility)
-          └─► src/composure-engine.js  Rolling personal pulse baseline, >=6.0s flat breath-hold
-                                       detector (or >=3.0s with >=+6 bpm pulse lift), smooth
-                                       downward exhale clearance, >=1.5s sustained gate on
-                                       low-FPS ValidationCode 11, instant zero-debounce
-                                       invalidation on severe faults (codes 1, 2, 5, 6)
-                 └─► src/server.js     Loopback single-owner SSE stream, 300s session limit
+          └─► src/composure-engine.js  Rolling personal pulse baseline, configurable 4s/6s/8s
+                                       flat breath-hold detector (or early cue with >=+6 bpm pulse
+                                       lift), smooth downward Exhale auto-clear vs Manual clear,
+                                       >=1.5s sustained gate on low-FPS ValidationCode 11, instant
+                                       zero-debounce invalidation on severe faults (codes 1, 2, 5, 6)
+                 └─► src/server.js     Loopback single-owner SSE stream, /api/session/settings
+                                       (RAM-only 4s/6s/8s sensitivity), 300s session limit
                                        (30s breath warmup; configurable up to 900s via MAX_CAMERA_SESSION_MS),
-                                       heartbeat lease + Esc hardware teardown
-                        └─► public/app.js  Paper/Obsidian dual theme, 60fps GPU caret & ochre
-                                           aura, Breath Horizon, 3-Lane Session Replay,
-                                           full-span Rough Phrase Drill, Syntax-Weakness
-                                           Drills & 5-sprint transient RAM history rail
+                                       heartbeat lease + bounded Esc hardware teardown
+                        └─► public/app.js  Architectural Matte Paper/Obsidian dual theme (4 a11y
+                                           modes), git diff + 4-lang code picker with 0 false
+                                           indent typos, 60fps GPU caret & ochre aura, Breath
+                                           Horizon, 3-Lane Replay + Jump-to-Overlap, 3-Column Proof
+                                           Panel, 4-Lang/2-Depth Syntax Drills & 5-sprint RAM rail
 ```
 
 ### Recorded Live Webcam Run (Dec 20, 2026) & What It Drove
@@ -119,7 +121,7 @@ When I first ran KeyCadence against a live webcam at the SDK's `1280×720` defau
 npm test
 ```
 
-Runs **84 automated offline tests** (`test/composure-engine.test.js`, `test/lifecycle-and-privacy.test.js`, `test/replay-live-wiring.test.js`, `test/server-sse.test.js`, `test/studio-polish-regressions.test.js`) covering honest calibration and unmeasured breath-coverage gating (summary, delta, desktop breath graph, and zero-typo captions), pre-input `charIndex` round-trip alignment with `ComposureEngine`, 100% full-span retry completion, paste blocking & multi-char synthetic input `Speed: Withheld` suppression across Replay headline, top stat strip, SVG timeline, scrub readout, RAM history, and delta, synthetic offline preview internal clock parity (`20.6s` hold / `24.8s` bracket typo / `26.2s` `+3.8 bpm` pulse peak / `26.8s` hold end / `29.4s` exhale trough), breath-hold & smooth exhale detection, `ValidationCode` handling, camera lifecycle & `Esc` teardown across open modals, single-owner SSE isolation, curated passage cycling, dual-theme ARIA state, Session Replay & multi-line span comparison, personal syntax-weakness detection, 3-line targeted drills + Separate Check Line comparison (same minimum-sample gate for recommendation & comparison), strict `schemaVersion: 1` pattern-only JSON active-baseline replacement import (zero same-session doubling) & 3+1 pattern-drill-excluded baseline export, exiting Sample Preview on all user-authored entry points (including direct Custom paste), complete RAM/DOM wipe + monotonic `clearEpoch` guard against delayed async sprint completions and delayed `file.text()` imports, mobile soft-keyboard input bridging, and zero internal/CDN leaks.
+Runs **89 automated offline tests** (`test/composure-engine.test.js`, `test/lifecycle-and-privacy.test.js`, `test/replay-live-wiring.test.js`, `test/server-sse.test.js`, `test/studio-polish-regressions.test.js`) covering honest calibration and unmeasured breath-coverage gating (summary, delta, desktop breath graph, and zero-typo captions), pre-input `charIndex` round-trip alignment with `ComposureEngine`, 100% full-span retry completion, paste blocking & multi-char synthetic input mid-line `liveWpm` + Replay + Separate Check Line `Check withheld` suppression (zero false `Improved`, direct `Run Check Line Again` retry, single-keystroke `4/8 → 1/8` control), `git diff` header/deletion stripping & 1–3 line picker + multi-line Tab/Enter indentation across TS/Python/Rust/SQL (`0` false indent typos, WCAG non-trapping `Tab`, 100% Clear wipe), 4-language × 2-depth non-repeating drill bank (3 consecutive fresh sessions serve 3 distinct unseen check lines, v1 backwards-compatible JSON + optional integer progression, manual category switching, multi-session trend sparkline), separated 3-column Proof Panel (`Same-Line` vs `Unseen Check` vs `Multi-Session`), adaptive `4s / 6s / 8s` breath-hold sensitivity wired through `ComposureEngine` & `/api/session/settings` + `Exhale auto-clear` vs `Manual clear` + `Jump to Overlap`, synthetic offline preview internal clock parity (`20.6s` hold / `24.8s` bracket typo / `26.2s` `+3.8 bpm` pulse peak / `26.8s` hold end / `29.4s` exhale trough / `11 blinks recorded`), `ValidationCode` handling, camera lifecycle & `Esc` teardown across open modals, single-owner SSE isolation, curated passage cycling, dual-theme ARIA state, complete RAM/DOM wipe + monotonic `clearEpoch` guard against delayed async sprint completions and delayed `file.text()` imports, mobile soft-keyboard input bridging, and zero internal/CDN leaks.
 
 ---
 

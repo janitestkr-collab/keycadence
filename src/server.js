@@ -5,7 +5,7 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { fork } = require('child_process');
-const { ComposureEngine } = require('./composure-engine');
+const { ComposureEngine, ALLOWED_BREATH_HOLD_THRESHOLDS } = require('./composure-engine');
 const {
   isFatalSdkError,
   loadApiKey,
@@ -1501,6 +1501,7 @@ function createAppServer(options = {}) {
 
           // Wipe all prior owner history (typos, metrics, sprints, telemetry) so Owner 2 starts completely clean
           engine.resetAll(Date.now());
+          engine.setBreathHoldThresholdSec(6);
           mirrorVisible = true;
           ownerGeneration += 1;
           activeOwnerToken = crypto.randomBytes(24).toString('hex');
@@ -1818,6 +1819,13 @@ function createAppServer(options = {}) {
         if (typeof body.mirrorVisible === 'boolean') {
           mirrorVisible = body.mirrorVisible;
         }
+        if (body.breathHoldThresholdSec !== undefined) {
+          const threshRes = engine.setBreathHoldThresholdSec(body.breathHoldThresholdSec);
+          if (!threshRes.ok) {
+            sendJson(res, 400, { ok: false, error: threshRes.error });
+            return;
+          }
+        }
 
         const result = await startCameraSerialized(body.cameraId || null, auth.generation, requestSeq);
         sendJson(res, result.status, {
@@ -1941,6 +1949,35 @@ function createAppServer(options = {}) {
         }
         const summary = engine.completeSprint(body, Date.now());
         sendJson(res, 200, { ok: true, summary });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/session/settings') {
+        const body = await readJsonBody(req);
+        const auth = authorizeRequest(req, { body });
+        if (!auth.ok) {
+          sendJson(res, auth.status, { ok: false, error: auth.error });
+          return;
+        }
+        if (body.breathHoldThresholdSec === undefined) {
+          sendJson(res, 400, {
+            ok: false,
+            error: `Field "breathHoldThresholdSec" (${ALLOWED_BREATH_HOLD_THRESHOLDS.join('/')}) is required.`,
+          });
+          return;
+        }
+        const threshRes = engine.setBreathHoldThresholdSec(body.breathHoldThresholdSec);
+        if (!threshRes.ok) {
+          sendJson(res, 400, { ok: false, error: threshRes.error });
+          return;
+        }
+        const snap = buildStatePayload(Date.now());
+        broadcastSse('state', snap, auth.generation);
+        sendJson(res, 200, {
+          ok: true,
+          breathHoldThresholdSec: threshRes.breathHoldThresholdSec,
+          state: snap,
+        });
         return;
       }
 
