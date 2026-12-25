@@ -265,12 +265,12 @@ code {
    ========================================================================== */
 
 .top-bar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  display: flex;
   align-items: center;
-  gap: 14px;
+  justify-content: space-between;
+  gap: 12px;
   min-height: 74px;
-  padding: 12px 28px;
+  padding: 12px 24px;
   background: var(--canvas);
   min-width: 0;
 }
@@ -1734,7 +1734,7 @@ body[data-camera="error"] .subcue-message {
 }
 
 /* ==========================================================================
-   STATE 2: INTERACTIVE REPLAY CINEMA (Elevated Cards + Circular 48px Disc)
+   STATE 2: INTERACTIVE SESSION REPLAY (Elevated Cards + Circular 48px Disc)
    ========================================================================== */
 
 .replay-stage {
@@ -2404,12 +2404,286 @@ body[data-camera="error"] .subcue-message {
   color: var(--ash);
 }
 
+.delta-cell-wide {
+  grid-column: 1 / -1;
+}
+
 .delta-diff.is-good {
   color: var(--forest);
 }
 
 .delta-diff.is-warn {
   color: var(--gold-deep);
+}
+
+.delta-diff.is-neutral,
+.delta-values.is-neutral {
+  color: var(--ash);
+}
+
+/* Personal Syntax Weakness & Tomorrow Drill Card */
+.patterns-nav-btn {
+  position: relative;
+}
+
+.patterns-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--primary);
+  flex-shrink: 0;
+}
+
+.patterns-dot[hidden] {
+  display: none;
+}
+
+.weakness-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 22px 26px;
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  border: 1px solid var(--card-border);
+  box-shadow: var(--card-shadow);
+}
+
+.weakness-card[hidden] {
+  display: none;
+}
+
+.weakness-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.weakness-recommendation {
+  margin: 6px 0 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--stone);
+}
+
+.weakness-recommendation strong {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.weakness-status-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-subtle);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ash);
+  white-space: nowrap;
+}
+
+.weakness-status-pill.is-ready {
+  color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 11%, var(--surface));
+}
+
+.weakness-status-pill.is-good {
+  color: var(--forest);
+  background: var(--calm-soft);
+}
+
+.weakness-status-pill.is-warn {
+  color: var(--gold-deep);
+  background: var(--hold-soft);
+}
+
+.weakness-verdict-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  border-left: 3px solid var(--ash);
+}
+
+.weakness-verdict-box[hidden] {
+  display: none;
+}
+
+.weakness-verdict-box.is-improved {
+  border-left-color: var(--forest);
+}
+
+.weakness-verdict-box.is-worse {
+  border-left-color: var(--error);
+}
+
+.weakness-verdict-box.is-unchanged,
+.weakness-verdict-box.is-neutral {
+  border-left-color: var(--ash);
+}
+
+.weakness-verdict-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.weakness-verdict-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.weakness-verdict-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--stone);
+}
+
+.weakness-verdict-badge.is-improved {
+  color: var(--forest);
+}
+
+.weakness-verdict-badge.is-worse {
+  color: var(--error-text);
+}
+
+.weakness-verdict-detail {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--stone);
+}
+
+.weakness-category-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.weakness-category-grid.is-dialog {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.weakness-cat-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  border: 1px solid transparent;
+}
+
+.weakness-cat-cell.is-recommended {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 6%, var(--surface-subtle));
+}
+
+.weakness-cat-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.weakness-cat-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.weakness-cat-sym {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ash);
+}
+
+.weakness-cat-stats {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--stone);
+  font-variant-numeric: tabular-nums;
+}
+
+.weakness-cat-stats strong {
+  color: var(--ink);
+}
+
+.weakness-cat-note {
+  font-size: 11px;
+  color: var(--ash);
+}
+
+.weakness-actions-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.weakness-privacy-note {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ash);
+  margin-left: auto;
+}
+
+.pattern-dialog {
+  width: min(640px, calc(100vw - 32px));
+}
+
+.pattern-dialog .dialog-actions > button {
+  padding: 0 16px;
+  font-size: 12.5px;
+}
+
+.pattern-rec-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+}
+
+.pattern-drill-preview {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.pattern-drill-preview[hidden] {
+  display: none;
+}
+
+.pattern-drill-preview li.is-unseen-mask {
+  color: var(--ash);
+  font-style: italic;
+}
+
+body[data-state="replay"] #footerExportBtn,
+body[data-state="replay"] #footerClearBtn {
+  display: none;
 }
 
 /* 3-Column Observations */
@@ -2928,8 +3202,9 @@ dialog.studio-dialog[open]::backdrop {
    Responsive Tablet & Mobile Craft (390x844 — 0px overflow, >=44px targets)
    ========================================================================== */
 
-@media (max-width: 1260px) {
+@media (max-width: 1380px) {
   .top-bar {
+    display: grid;
     grid-template-columns: auto 1fr;
     grid-template-rows: auto auto;
     padding: 12px 20px 10px;
@@ -3017,8 +3292,8 @@ dialog.studio-dialog[open]::backdrop {
   }
 
   .top-left {
-    gap: 6px;
-    flex-wrap: nowrap;
+    gap: 5px;
+    flex-wrap: wrap;
     align-items: center;
     min-width: 0;
   }
@@ -3038,15 +3313,11 @@ dialog.studio-dialog[open]::backdrop {
     font-size: 14.5px;
   }
 
-  .preview-badge {
-    display: none;
-  }
-
-  body[data-mobile-controls="open"] .preview-badge:not([hidden]),
-  body[data-state="replay"] .preview-badge:not([hidden]) {
+  .preview-badge:not([hidden]) {
     display: inline-flex;
     font-size: 10px;
-    padding: 3px 8px;
+    padding: 3px 7px;
+    white-space: nowrap;
   }
 
   .top-right {
@@ -3271,6 +3542,29 @@ dialog.studio-dialog[open]::backdrop {
 
   .replay-canvas-wrap {
     height: 248px;
+  }
+
+  .weakness-card {
+    padding: 16px 14px;
+    border-radius: 22px;
+  }
+
+  .weakness-category-grid,
+  .weakness-category-grid.is-dialog {
+    grid-template-columns: 1fr;
+  }
+
+  .weakness-actions-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .weakness-actions-row > button {
+    width: 100%;
+  }
+
+  .weakness-privacy-note {
+    margin-left: 0;
   }
 
   .replay-actions-row {

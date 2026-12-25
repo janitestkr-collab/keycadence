@@ -7,8 +7,8 @@
 | Proof | Verified Result | Source |
 | --- | --- | --- |
 | **Live SmartSpectra Webcam Run** | **`83.6 bpm`** final adaptive baseline (`+2.1 bpm` peak relative delta), **`24.32 fps`** (`1,126` frames full session), **`4` typos**, **`enableTelemetry: false`** | Recorded seated webcam run (Dec 20, 2026) |
-| **Daily-Use Studio Scope** | **20** curated passages (`10` Prose + `10` TypeScript/Python/Rust/SQL) + **Custom Paste** (RAM only) + **Paper / Obsidian** themes + **390px** mobile (`0px` overflow) | `public/passages.js`, `public/app.js` |
-| **Offline Verification Suite** | **`67 / 67`** automated tests passing (`0` failures, `0` skips, `0` API credits) | `npm test` (`Node.js v24.18.0`) |
+| **Daily-Use Studio Scope** | **20** curated passages (`10` Prose + `10` TypeScript/Python/Rust/SQL) + **Custom Paste** (RAM only) + **Personal Syntax-Weakness Drills** (3 fresh lines + unseen check + strict pattern-only JSON) + **Paper / Obsidian** themes + **390px** mobile (`0px` overflow) | `public/passages.js`, `public/app.js` |
+| **Offline Verification Suite** | **`76 / 76`** automated tests passing (`0` failures, `0` skips, `0` API credits) | `npm test` (`Node.js v24.18.0`) |
 
 ---
 
@@ -17,18 +17,18 @@
 Requires **Node.js 20+**. Launch the zero-dependency local studio offline without installing the native SDK or consuming session credits:
 
 ```sh
-git clone <repository-url>
+git clone https://github.com/needpair/keycadence.git
 cd keycadence
 npm run start:offline
 ```
 
 1. **Open `http://127.0.0.1:4317`** — pick **Prose**, **Code**, or **Custom**, choose **Passage / 45s / 60s / Zen**, and start typing on the first keypress (press **Enter** after 20+ characters to finish early).
-2. **Scrub or Play the 3-Lane Replay Cinema** — click **Play** (`Space`, `1×`/`2×`) or jump straight to any crimson typo dot or amber breath-hold band on one shared timeline.
-3. **Click `Drill Rough Phrase`** — isolate the exact rough line for a focused Attempt 2 retry and compare **Attempt 1 vs Attempt 2 Delta** in transient RAM history (`Clear Session Data` purges everything).
+2. **Scrub or Play the 3-Lane Session Replay** — click **Play** (`Space`, `1×`/`2×`) or jump straight to any crimson typo dot or amber breath-hold band on one shared timeline.
+3. **Click `Drill Rough Phrase` or open `Patterns`** — isolate the exact rough line for a full-span Attempt 2 comparison in RAM, or review recurring syntax typo categories (`parentheses`, `braces`, `brackets`, `arrows_ops`, `colons_semicolons`, `quotes`), run **3 fresh targeted lines + 1 separate unseen check**, and optionally export/import strict pattern-only JSON (`schemaVersion: 1`, integer counts only—zero source code, keys, timestamps, IDs, or biometrics). `Clear Session Data` purges RAM runs, custom text, and pattern stats.
 
-While the offline server is running, inspect read-only **Sample Preview (Offline)** states directly:
+While the offline server is running, inspect offline **Sample Preview** states directly (camera controls stay disabled; the sample replay also supports clean keyboard line practice with zero server calls):
 - Breath-hold aura & horizon: `http://127.0.0.1:4317/?preview=tension`
-- 3-Lane Obsidian/Paper Replay Cinema: `http://127.0.0.1:4317/?preview=replay`
+- 3-Lane Obsidian/Paper Session Replay: `http://127.0.0.1:4317/?preview=replay`
 - Pre-flight baseline lock: `http://127.0.0.1:4317/?preview=calibrating`
 - Consent sheet preview: `http://127.0.0.1:4317/?preview=consent`
 
@@ -39,8 +39,8 @@ While the offline server is running, inspect read-only **Sample Preview (Offline
 ### Warm Paper Studio — Eye-Level Typing & Breath Horizon *(Sample Preview, Offline)*
 ![Paper Studio Live Typing and Breath Horizon](docs/previews/paper-studio-live.png)
 
-### Obsidian Studio — 3-Lane Replay Cinema & Rough Phrase Drill *(Sample Preview, Offline)*
-![Obsidian 3-Lane Replay Cinema](docs/previews/obsidian-replay.png)
+### Obsidian Studio — 3-Lane Session Replay & Rough Phrase Drill *(Sample Preview, Offline)*
+![Obsidian 3-Lane Session Replay](docs/previews/obsidian-replay.png)
 
 ### Explicit Consent Sheet & Responsive 390px Mobile Layout
 | Camera Session Consent | Mobile 390px Layout *(Sample Preview, Offline)* |
@@ -85,8 +85,9 @@ Webcam (640x480 @ 30fps)
                                        budget (configurable up to 900s via MAX_CAMERA_SESSION_MS),
                                        heartbeat lease + Esc hardware teardown
                         └─► public/app.js  Paper/Obsidian dual theme, 60fps GPU caret & ochre
-                                           aura, Breath Horizon, 3-Lane Replay Cinema,
-                                           Drill Rough Phrase & 5-sprint RAM history rail
+                                           aura, Breath Horizon, 3-Lane Session Replay,
+                                           full-span Rough Phrase Drill, Syntax-Weakness
+                                           Drills & 5-sprint RAM history rail
 ```
 
 ### Recorded Live Webcam Run (Dec 20, 2026) & What It Drove
@@ -118,7 +119,7 @@ When I first ran KeyCadence against a live webcam at the SDK's `1280×720` defau
 npm test
 ```
 
-Runs **67 automated offline tests** (`test/composure-engine.test.js`, `test/lifecycle-and-privacy.test.js`, `test/replay-live-wiring.test.js`, `test/server-sse.test.js`, `test/studio-polish-regressions.test.js`) covering honest calibration and unmeasured breath-coverage gating, breath-hold & smooth exhale detection, `ValidationCode` handling, camera lifecycle & `Esc` teardown across open modals, single-owner SSE isolation, curated passage cycling, dual-theme ARIA state, Replay & same-span Attempt 1→2 comparison, keyboard-only sample preview instant try, mobile soft-keyboard input bridging, and zero internal/CDN leaks.
+Runs **76 automated offline tests** (`test/composure-engine.test.js`, `test/lifecycle-and-privacy.test.js`, `test/replay-live-wiring.test.js`, `test/server-sse.test.js`, `test/studio-polish-regressions.test.js`) covering honest calibration and unmeasured breath-coverage gating (summary, delta, desktop breath graph, and zero-typo captions), pre-input `charIndex` round-trip parity with `ComposureEngine`, 100% full-span retry completion, paste-exploit blocking on answer inputs, breath-hold & smooth exhale detection, `ValidationCode` handling, camera lifecycle & `Esc` teardown across open modals, single-owner SSE isolation, curated passage cycling, dual-theme ARIA state, Session Replay & multi-line span comparison, personal syntax-weakness detection, 3-line fresh drills + unseen verification (improved/unchanged/worse), strict `schemaVersion: 1` pattern-only JSON export/import validation, keyboard-only sample preview instant try & honest RAM clear, mobile soft-keyboard input bridging, and zero internal/CDN leaks.
 
 ---
 

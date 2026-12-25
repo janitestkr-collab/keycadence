@@ -1899,7 +1899,10 @@ function createAppServer(options = {}) {
           {
             wpm: body.wpm,
             isWrong: Boolean(body.isWrong),
-            cursor: body.cursor || 0,
+            cursor:
+              typeof body.cursor === 'number' && Number.isFinite(body.cursor) && body.cursor >= 0
+                ? Math.floor(body.cursor)
+                : 0,
             acc: typeof body.acc === 'number' ? body.acc : null,
             sprintStart: Boolean(body.sprintStart),
             mode: body.mode === 'code' || body.mode === 'prose' ? body.mode : null,

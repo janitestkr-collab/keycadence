@@ -94,6 +94,14 @@
           </button>
         </div>
 
+        <button type="button" class="quiet-nav-btn patterns-nav-btn" id="openPatternsBtn" title="Syntax weakness profile and pattern-only JSON import/export">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M8 7L4 12L8 17M16 7L20 12L16 17M13.5 5.5L10.5 18.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Patterns</span>
+          <span class="patterns-dot" id="patternsNavDot" hidden aria-hidden="true"></span>
+        </button>
+
         <button type="button" class="quiet-nav-btn" id="openConsentBtn">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path d="M12 3.2L4.5 6.4V11.6C4.5 16.2 7.7 20 12 21C16.3 20 19.5 16.2 19.5 11.6V6.4L12 3.2Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
@@ -359,7 +367,7 @@
         </div>
       </section>
 
-      <!-- ==================== STATE 2: INTERACTIVE REPLAY CINEMA ==================== -->
+      <!-- ==================== STATE 2: INTERACTIVE SESSION REPLAY ==================== -->
       <section class="replay-stage" id="replayStage" aria-label="Post-sprint composure replay" hidden>
         <div class="replay-column">
           <!-- Persistent teardown/camera error notice visible across Replay view -->
@@ -370,7 +378,7 @@
             </button>
           </div>
 
-          <!-- Elevated Replay Cinema Surface Card -->
+          <!-- Elevated Session Replay Surface Card -->
           <div class="replay-hero-card">
             <!-- Editorial Serif Verdict & Single-Line Telemetry Strip -->
             <div class="replay-header">
@@ -524,6 +532,48 @@
             </div>
           </div>
 
+          <!-- Personal Syntax Weakness & Return-Tomorrow Drill Card (RAM only) -->
+          <section class="weakness-card" id="weaknessCard" aria-label="Personal syntax weakness analysis" hidden>
+            <div class="weakness-head">
+              <div>
+                <div class="drill-kicker" id="weaknessKicker">SYNTAX WEAKNESS PROFILE · RAM ONLY</div>
+                <p class="weakness-recommendation" id="weaknessRecommendation">
+                  Complete runs or paste Custom code to track recurring syntax patterns.
+                </p>
+              </div>
+              <span class="weakness-status-pill" id="weaknessStatusPill">Collecting sample</span>
+            </div>
+
+            <div class="weakness-verdict-box" id="weaknessVerdictBox" hidden></div>
+            <div class="camera-error-banner weakness-error-banner" id="replayPatternError" role="alert" hidden>
+              <span class="camera-error-text" id="replayPatternErrorText"></span>
+            </div>
+
+            <div class="weakness-category-grid" id="weaknessCategoryGrid"></div>
+
+            <div class="weakness-actions-row">
+              <button type="button" class="btn-primary-studio" id="replayStartPatternDrillBtn" disabled>
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M8 7L4 12L8 17M16 7L20 12L16 17M13.5 5.5L10.5 18.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span id="replayStartPatternDrillLabel">Start 3-Line Weakness Drill</span>
+              </button>
+              <button type="button" class="btn-secondary-studio" id="replayExportPatternBtn">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M12 4.5V15.5M12 15.5L7.5 11M12 15.5L16.5 11M5 19.5H19" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>Export Pattern JSON</span>
+              </button>
+              <button type="button" class="btn-tonal-pill" id="replayImportPatternBtn">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M12 15.5V4.5M12 4.5L7.5 9M12 4.5L16.5 9M5 19.5H19" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>Import Pattern JSON</span>
+              </button>
+              <span class="weakness-privacy-note">Schema v1 counts only · 0 code, keys, timestamps, or biometrics</span>
+            </div>
+          </section>
+
           <!-- 5-Sprint In-Memory RAM History Rail (0 saved to disk, purged by Clear Session Data) -->
           <div class="ram-history-rail" id="ramHistoryRail" aria-label="In-memory sprint history" hidden>
             <span class="ram-kicker" id="ramHistoryCount">RAM HISTORY · 0/5</span>
@@ -558,6 +608,13 @@
             <path d="M16 9L21 15M21 9L16 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
           </svg>
           <span id="audioLabel">Sound</span>
+        </button>
+
+        <button type="button" class="footer-link-btn" id="footerPatternsBtn" title="Open syntax weakness patterns and pattern-only JSON import/export">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M8 7L4 12L8 17M16 7L20 12L16 17M13.5 5.5L10.5 18.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Patterns</span>
         </button>
 
         <button type="button" class="footer-link-btn" id="footerExportBtn">
@@ -644,8 +701,8 @@
             </svg>
           </span>
           <div>
-            <strong>Esc stops anytime</strong>
-            <span>Bounded release + RAM clear.</span>
+            <strong>Esc stops camera</strong>
+            <span>Hardware release anytime (Clear wipes RAM).</span>
           </div>
         </li>
       </ul>
@@ -720,7 +777,7 @@
 
       <div class="custom-meta-row">
         <span id="customCharCount">0 / 1200 chars</span>
-        <span>RAM only · cleared on Restart or Clear Session Data</span>
+        <span>RAM only · stays across Restart until Clear Session Data</span>
       </div>
 
       <div class="dialog-actions">
@@ -734,6 +791,70 @@
           Cancel
         </button>
       </div>
+    </div>
+  </dialog>
+
+  <!-- ==================== NATIVE <dialog> 3: SYNTAX PATTERNS & TOMORROW DRILL ==================== -->
+  <dialog class="studio-dialog pattern-dialog" id="patternDialog" closedby="any" aria-labelledby="patternDialogTitle">
+    <div class="dialog-sheet">
+      <div class="dialog-drag-handle" aria-hidden="true"></div>
+      <div class="dialog-head">
+        <div class="dialog-head-title">
+          <h1 class="dialog-title" id="patternDialogTitle">Syntax Weakness Patterns</h1>
+          <span class="weakness-status-pill" id="dialogPatternStatusPill">Collecting sample</span>
+        </div>
+        <button type="button" class="dialog-close" id="closePatternBtn" aria-label="Close syntax patterns dialog">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M6 6L18 18M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+
+      <p class="dialog-lead">
+        Tracks recurring typo categories and typing opportunities across completed sprints and Custom code in RAM. Export strict pattern counts today and import them tomorrow for 3 fresh drill lines plus an unseen check.
+      </p>
+
+      <div class="camera-error-banner consent-error-banner" id="patternErrorBanner" role="alert" hidden>
+        <span class="camera-error-text" id="patternErrorBannerText"></span>
+      </div>
+
+      <div class="weakness-verdict-box" id="dialogVerificationBox" hidden></div>
+
+      <div class="weakness-category-grid is-dialog" id="dialogCategoryGrid"></div>
+
+      <div class="pattern-rec-box" id="dialogRecommendationBox">
+        <p class="weakness-recommendation" id="dialogRecommendationText">
+          Need at least 3 opportunities and 2 typos in a category before recommending a drill.
+        </p>
+        <ol class="pattern-drill-preview" id="dialogDrillPreview" hidden></ol>
+      </div>
+
+      <div class="dialog-actions">
+        <button type="button" class="btn-primary-studio" id="startPatternDrillBtn" disabled>
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M5 12H19M13.5 6.5L19 12L13.5 17.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span id="startPatternDrillLabel">Start 3-Line Drill + Unseen Check</span>
+        </button>
+        <button type="button" class="btn-secondary-studio" id="exportPatternJsonBtn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 4.5V15.5M12 15.5L7.5 11M12 15.5L16.5 11M5 19.5H19" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Export Pattern JSON</span>
+        </button>
+        <button type="button" class="btn-tonal-pill" id="importPatternJsonBtn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 15.5V4.5M12 4.5L7.5 9M12 4.5L16.5 9M5 19.5H19" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Import Pattern JSON</span>
+        </button>
+      </div>
+
+      <input type="file" id="patternFileInput" accept=".json,application/json" hidden />
+
+      <p class="dialog-scope">
+        Strict pattern-only JSON (<code>schemaVersion: 1</code>): 0 source code · 0 raw keys · 0 char positions · 0 timestamps · 0 IDs · 0 biometrics.
+      </p>
     </div>
   </dialog>
 

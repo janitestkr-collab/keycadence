@@ -7,12 +7,24 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const passages = require('../public/passages.js');
+const { ComposureEngine } = require('../src/composure-engine');
 const {
   buildReplayModel,
   extractRoughPhrase,
+  getRequiredSpanCharIndices,
   sliceAttemptToSpan,
   computeAttemptDelta,
   hasValidBreathMeasurement,
+  SYNTAX_CATEGORY_KEYS,
+  classifySyntaxChar,
+  createEmptyPatternProfile,
+  analyzeRunSyntaxStats,
+  mergePatternProfiles,
+  evaluateSyntaxWeaknesses,
+  generateSyntaxDrillPack,
+  compareVerificationAgainstBaseline,
+  buildPatternExportPayload,
+  validatePatternProfileJson,
 } = require('../public/app.js');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -24,6 +36,7 @@ function createStudioVm({ search = '', fetchImpl = null, perfNowFn = null } = {}
   const elements = new Map();
   const windowListeners = new Map();
   const fetchCalls = [];
+  const createdDownloads = [];
   let syntheticNow = 1000;
 
   function makeEl(id, tag = 'DIV') {
@@ -74,7 +87,13 @@ function createStudioVm({ search = '', fetchImpl = null, perfNowFn = null } = {}
       },
       focus() { doc.activeElement = this; },
       contains(child) {
-        return Boolean(child && child.id === 'drillPhraseBtnLabel' && id === 'drillPhraseBtn');
+        return Boolean(
+          child &&
+            ((child.id === 'drillPhraseBtnLabel' && id === 'drillPhraseBtn') ||
+              (child.id === 'confirmCameraLabel' && id === 'confirmCameraBtn') ||
+              (child.id === 'startPatternDrillLabel' && id === 'startPatternDrillBtn') ||
+              (child.id === 'replayStartPatternDrillLabel' && id === 'replayStartPatternDrillBtn'))
+        );
       },
       querySelector() { return null; },
       setAttribute(k, v) { attrs.set(k, String(v)); },
@@ -100,7 +119,9 @@ function createStudioVm({ search = '', fetchImpl = null, perfNowFn = null } = {}
     customTextInput: 'TEXTAREA',
     consentDialog: 'DIALOG',
     customPasteDialog: 'DIALOG',
+    patternDialog: 'DIALOG',
     consentCheck: 'INPUT',
+    patternFileInput: 'INPUT',
   };
 
   const getEl = (id) => {
@@ -127,7 +148,13 @@ function createStudioVm({ search = '', fetchImpl = null, perfNowFn = null } = {}
       return [];
     },
     createElement(tag) {
-      return makeEl(`dyn_${Math.random().toString(36).slice(2, 7)}`, tag.toUpperCase());
+      const el = makeEl(`dyn_${Math.random().toString(36).slice(2, 7)}`, tag.toUpperCase());
+      if (tag.toLowerCase() === 'a') {
+        el.click = () => {
+          createdDownloads.push({ download: el.download || '', href: el.href || '' });
+        };
+      }
+      return el;
     },
     createDocumentFragment() {
       return { children: [], appendChild(n) { this.children.push(n); } };
@@ -158,12 +185,32 @@ function createStudioVm({ search = '', fetchImpl = null, perfNowFn = null } = {}
     KEYCADENCE_PASSAGES: passages,
   };
 
+  const blobStore = new Map();
+  let blobSeq = 0;
+
   const ctx = vm.createContext({
     window: win,
     document: doc,
     localStorage: win.localStorage,
     navigator: {},
     URLSearchParams,
+    Blob: class FakeBlob {
+      constructor(parts, opts = {}) {
+        this.parts = parts;
+        this.type = opts.type || '';
+      }
+      text() {
+        return Promise.resolve(this.parts.join(''));
+      }
+    },
+    URL: {
+      createObjectURL(blob) {
+        const u = `blob:test-${++blobSeq}`;
+        blobStore.set(u, blob.parts ? blob.parts.join('') : '');
+        return u;
+      },
+      revokeObjectURL() {},
+    },
     performance: {
       now: () => (typeof perfNowFn === 'function' ? perfNowFn() : syntheticNow),
     },
@@ -192,6 +239,8 @@ function createStudioVm({ search = '', fetchImpl = null, perfNowFn = null } = {}
     colorSchemeMeta,
     documentElement,
     fetchCalls,
+    createdDownloads,
+    blobStore,
     setNow(ms) { syntheticNow = ms; },
     flushMicrotasks: () => new Promise((r) => setImmediate(r)),
   };
@@ -550,13 +599,18 @@ test('Same-span retry delta slices Attempt 1 strictly to [startChar, endChar) so
   assert.equal(deltaClean.typos.delta, -1);
   assert.deepEqual(deltaNoisy, deltaClean, 'Typos on other lines MUST NOT alter same-span Attempt 1 vs Attempt 2 delta');
 
-  // Incomplete Attempt 1 span MUST NOT produce a bogus delta
+  // Incomplete Attempt 1 span MUST NOT produce a numeric delta — returns neutral incomplete_span
   const incompleteModel = buildReplayModel(
     { mode: 'code', cameraUsed: false, durationSec: 5.0, finalWpm: 70, finalAcc: 98, typos: [] },
     { passageText: codeText, keyTimeline: runCleanOthers.timeline.slice(0, 15) }
   );
   assert.equal(sliceAttemptToSpan(incompleteModel, rough).valid, false);
-  assert.equal(computeAttemptDelta(incompleteModel, attempt2, { span: rough }), null);
+  const incompleteDelta = computeAttemptDelta(incompleteModel, attempt2, { span: rough });
+  assert.ok(incompleteDelta && incompleteDelta.comparable === false);
+  assert.equal(incompleteDelta.status, 'incomplete_span');
+  assert.equal(incompleteDelta.duration, null);
+  assert.equal(incompleteDelta.typos, null);
+  assert.equal(incompleteDelta.speed, null);
 });
 
 test('Keyboard-only Sample Preview -> Try this line now -> Attempt 1 -> Retry Attempt 2 runs with 0 fetches and neutral Unmeasured breath', async () => {
@@ -651,6 +705,640 @@ test('Mobile soft-keyboard beforeinput/input bridge and collapsed header toggle 
     preventDefault() {},
   });
   assert.ok(getEl('sprintClockMeta').textContent.includes('5 /'));
+});
+
+test('Pre-input charIndex round-trip parity with ComposureEngine at boundary indices 5 and 65 for span [6, 66)', async () => {
+  const customCode = [
+    'let a',
+    'const stable = batch.filter((f) => f.ok && f.deltaMs <= 42);',
+    'return stable;',
+  ].join('\n');
+  // Index 5 is '\n' right before target line; target line spans [6, 66), last target char ';' is index 65.
+  assert.equal(customCode[5], '\n');
+  assert.equal(customCode.slice(6, 66), 'const stable = batch.filter((f) => f.ok && f.deltaMs <= 42);');
+  assert.equal(customCode[65], ';');
+
+  async function runWithEngineTypoAt(typoIndex) {
+    let nowMs = 50000;
+    const engine = new ComposureEngine({ nowMs });
+    const sentKeystrokes = [];
+
+    const vmEnv = createStudioVm({
+      perfNowFn: () => nowMs,
+      fetchImpl: async (url, init = {}) => {
+        const body = init.body ? JSON.parse(init.body) : {};
+        if (url === '/api/session/claim') {
+          return { ok: true, status: 200, async json() { return { ok: true, ownerToken: 'tok_parity' }; } };
+        }
+        if (url === '/api/session/sprint/reset') {
+          engine.resetSprint({ mode: body.mode }, nowMs);
+          return { ok: true, status: 200, async json() { return { ok: true }; } };
+        }
+        if (url === '/api/session/keystroke') {
+          sentKeystrokes.push(body);
+          engine.recordKeystroke(body, nowMs);
+          return { ok: true, status: 200, async json() { return { ok: true }; } };
+        }
+        if (url === '/api/session/sprint/complete') {
+          const summary = engine.completeSprint(body, nowMs);
+          return { ok: true, status: 200, async json() { return { ok: true, summary }; } };
+        }
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      },
+    });
+    await vmEnv.flushMicrotasks();
+
+    // Load Custom Code (Preserve code lines)
+    vmEnv.getEl('customFmtCode').click();
+    vmEnv.getEl('customTextInput').value = customCode;
+    vmEnv.getEl('customTextInput').dispatchEvent('input');
+    vmEnv.getEl('applyCustomBtn').click();
+    await vmEnv.flushMicrotasks();
+
+    // Type every character of customCode with exactly ONE typo at typoIndex
+    for (let i = 0; i < customCode.length; i++) {
+      nowMs += 130;
+      const expected = customCode[i];
+      if (i === typoIndex) {
+        vmEnv.win.dispatchEvent('keydown', { key: 'Z', preventDefault() {} });
+      } else if (expected === '\n') {
+        vmEnv.win.dispatchEvent('keydown', { key: 'Enter', preventDefault() {} });
+      } else {
+        vmEnv.win.dispatchEvent('keydown', { key: expected, preventDefault() {} });
+      }
+    }
+    await vmEnv.flushMicrotasks();
+    await vmEnv.flushMicrotasks();
+
+    const summary = engine.buildReplaySummary(nowMs);
+    const wrongPayload = sentKeystrokes.find((k) => k.isWrong);
+    assert.ok(wrongPayload, 'Expected wrong keystroke payload');
+    assert.equal(wrongPayload.cursor, typoIndex, `Client must send pre-input charIndex ${typoIndex}`);
+    assert.equal(summary.typos.length, 1);
+    assert.equal(summary.typos[0].cursor, typoIndex, `ComposureEngine must preserve pre-input charIndex ${typoIndex}`);
+
+    const model = buildReplayModel(summary, {
+      passageText: customCode,
+      keyTimeline: customCode.split('').map((_, idx) => ({
+        t: +(idx * 0.13).toFixed(2),
+        cursor: idx,
+        wrong: idx === typoIndex,
+      })),
+    });
+    return sliceAttemptToSpan(model, {
+      startChar: 6,
+      endChar: 66,
+      text: customCode.slice(6, 66),
+    });
+  }
+
+  // Typo at preceding newline index 5 MUST NOT bleed into target span [6, 66)
+  const spanFromIdx5 = await runWithEngineTypoAt(5);
+  assert.equal(spanFromIdx5.valid, true);
+  assert.equal(spanFromIdx5.typoCount, 0, 'Typo at preceding newline index 5 must yield 0 typos in [6, 66)');
+
+  // Typo at last target char index 65 MUST stay inside target span [6, 66)
+  const spanFromIdx65 = await runWithEngineTypoAt(65);
+  assert.equal(spanFromIdx65.valid, true);
+  assert.equal(spanFromIdx65.typoCount, 1, 'Typo at last target char index 65 must yield 1 typo in [6, 66)');
+});
+
+test('Full-span 100% completion required for Attempt 1->2 delta (20/60 & 45/60 show neutral Incomplete span) + multi-line range display', async () => {
+  let nowMs = 10000;
+  const vmEnv = createStudioVm({ search: '?preview=replay', perfNowFn: () => nowMs });
+  const { win, getEl } = vmEnv;
+  const targetLine = 'const stable = batch.filter((f) => f.ok && f.deltaMs <= 42);';
+  assert.equal(targetLine.length, 60);
+
+  // Start clean Attempt 1 and complete all 60 chars with 1 typo at index 27
+  getEl('drillPhraseBtn').click();
+  for (let i = 0; i < targetLine.length; i++) {
+    nowMs += 140;
+    win.dispatchEvent('keydown', { key: i === 27 ? 'x' : targetLine[i], preventDefault() {} });
+  }
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+  assert.equal(getEl('drillPhraseBtnLabel').textContent, 'Retry This Line (Attempt 2)');
+
+  // Attempt 2 cut short at 20/60 chars via Enter -> MUST show neutral Incomplete span (NEVER 8.3s->2.8s or 1->0)
+  getEl('drillPhraseBtn').click();
+  for (let i = 0; i < 20; i++) {
+    nowMs += 140;
+    win.dispatchEvent('keydown', { key: targetLine[i], preventDefault() {} });
+  }
+  win.dispatchEvent('keydown', { key: 'Enter', preventDefault() {} });
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  assert.equal(getEl('attemptDeltaPanel').hidden, false);
+  const html20 = getEl('attemptDeltaGrid').innerHTML;
+  assert.ok(html20.includes('Incomplete span'), `20/60 retry must show Incomplete span, got: ${html20}`);
+  assert.ok(html20.includes('20 / 60 chars'));
+  assert.equal(html20.includes('1 → <strong>0</strong>'), false, 'Partial 20/60 retry must never claim 1->0 typos');
+  assert.equal(html20.includes('Line Time'), false, 'Partial 20/60 retry must never show time speedup');
+
+  // Attempt 2 cut short at 45/60 chars at same pace -> STILL neutral Incomplete span (NEVER inflated 117 WPM)
+  getEl('drillPhraseBtn').click();
+  for (let i = 0; i < 45; i++) {
+    nowMs += 140;
+    win.dispatchEvent('keydown', { key: targetLine[i], preventDefault() {} });
+  }
+  win.dispatchEvent('keydown', { key: 'Enter', preventDefault() {} });
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  const html45 = getEl('attemptDeltaGrid').innerHTML;
+  assert.ok(html45.includes('Incomplete span'), `45/60 retry must show Incomplete span, got: ${html45}`);
+  assert.ok(html45.includes('45 / 60 chars'));
+  assert.equal(html45.includes('Speed &amp; Acc'), false, 'Partial 45/60 retry must never render Speed & Acc cell');
+  assert.equal(html45.includes('→'), false, 'Partial 45/60 retry must never render before->after numeric comparison');
+
+  // Full 60/60 completion after preserved baseline NOW renders valid comparison
+  getEl('drillPhraseBtn').click();
+  for (let i = 0; i < targetLine.length; i++) {
+    nowMs += 110;
+    win.dispatchEvent('keydown', { key: targetLine[i], preventDefault() {} });
+  }
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  const html60 = getEl('attemptDeltaGrid').innerHTML;
+  assert.equal(html60.includes('Incomplete span'), false);
+  assert.ok(html60.includes('Line Time'));
+  assert.ok(html60.includes('1 → <strong>0</strong>'));
+
+  // Multi-line merge range display when short code line (<18 chars) merges neighbor
+  const pyCode = passages.code[3].text; // Line 2: '    if not samples:' (15 chars) merges Line 3: '        return []'
+  const line2Cursor = pyCode.indexOf('if not samples:');
+  const merged = extractRoughPhrase(pyCode, [{ t: 4.0, cursor: line2Cursor + 3 }], []);
+  assert.equal(merged.startLine, 2);
+  assert.equal(merged.endLine, 3);
+  assert.equal(merged.lineCount, 2);
+  assert.ok(merged.text.includes('if not samples:') && merged.text.includes('return []'));
+  assert.equal(getRequiredSpanCharIndices(pyCode, merged.startChar, merged.endChar).length, merged.text.length);
+});
+
+test('Paste exploit (insertFromPaste, paste event, multi-char burst) is rejected on answer inputs while Custom Paste still works', () => {
+  const vmEnv = createStudioVm();
+  const { win, getEl } = vmEnv;
+  const bridge = getEl('mobileInputBridge');
+  const runway = getEl('typingRunway');
+  const pastedLine = 'const stable = batch.filter((f) => f.ok && f.deltaMs <= 42);';
+
+  // 1. insertFromPaste on mobileInputBridge must be rejected with calm inline hint
+  let prevented1 = false;
+  bridge.dispatchEvent('beforeinput', {
+    inputType: 'insertFromPaste',
+    data: pastedLine,
+    preventDefault() { prevented1 = true; },
+  });
+  assert.equal(prevented1, true);
+  assert.equal(bridge.value, '');
+  assert.ok(getEl('sprintClockMeta').textContent.includes('0 / '), 'insertFromPaste must advance 0 chars');
+  assert.equal(getEl('replayStage').hidden, true, 'Pasting a line must never complete a sprint');
+  assert.ok(getEl('subcueText').innerHTML.toLowerCase().includes('custom'));
+
+  // 2. Fallback input event with insertFromPaste or >16 char burst must also be rejected
+  bridge.value = pastedLine;
+  bridge.dispatchEvent('input', { inputType: 'insertFromPaste' });
+  assert.equal(bridge.value, '');
+  assert.ok(getEl('sprintClockMeta').textContent.includes('0 / '));
+
+  bridge.value = pastedLine;
+  bridge.dispatchEvent('input', { inputType: 'insertText' });
+  assert.equal(bridge.value, '');
+  assert.ok(getEl('sprintClockMeta').textContent.includes('0 / '));
+
+  // 3. Direct paste event on typingRunway and window rejected
+  let preventedPaste = false;
+  runway.dispatchEvent('paste', { preventDefault() { preventedPaste = true; } });
+  assert.equal(preventedPaste, true);
+  let preventedWinPaste = false;
+  win.dispatchEvent('paste', { target: runway, preventDefault() { preventedWinPaste = true; } });
+  assert.equal(preventedWinPaste, true);
+
+  // 4. Custom Paste dialog remains 100% functional for loading user passages
+  getEl('customFmtCode').click();
+  getEl('customTextInput').value = pastedLine;
+  getEl('customTextInput').dispatchEvent('input');
+  assert.equal(getEl('applyCustomBtn').disabled, false);
+  getEl('applyCustomBtn').click();
+  assert.ok(getEl('sprintClockMeta').textContent.includes(`/ ${pastedLine.length} chars`));
+});
+
+test('Desktop breath graph and zero-typo caption gate on hasValidBreathMeasurement (empty, single, and broken waveforms never say Steady breath)', async () => {
+  const cases = [
+    { name: 'empty 0s trace', trace: [] },
+    { name: 'single sample', trace: [{ t: 4.0, value: 0.25 }] },
+    {
+      name: 'broken 3-sample disjoint trace',
+      trace: [
+        { t: 1.0, value: 0.1 },
+        { t: 5.0, value: 0.2 },
+        { t: 10.0, value: 0.3 },
+      ],
+    },
+  ];
+
+  for (const tc of cases) {
+    let nowMs = 20000;
+    const targetText = 'steady breath test line without errors';
+    const vmEnv = createStudioVm({
+      perfNowFn: () => nowMs,
+      fetchImpl: async (url) => {
+        if (url === '/api/session/claim') {
+          return { ok: true, status: 200, async json() { return { ok: true, ownerToken: 'tok_unm' }; } };
+        }
+        if (url === '/api/session/sprint/complete') {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                ok: true,
+                summary: {
+                  mode: 'prose',
+                  cameraUsed: true,
+                  durationSec: 12.0,
+                  restingBaseBpm: 68,
+                  finalWpm: 70,
+                  finalAcc: 100.0,
+                  breathTrace: tc.trace,
+                  holdZones: [],
+                  typos: [],
+                  blinks: [],
+                  wpmSamples: [{ t: 2, wpm: 70 }, { t: 12, wpm: 70 }],
+                },
+              };
+            },
+          };
+        }
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      },
+    });
+    await vmEnv.flushMicrotasks();
+
+    vmEnv.getEl('customTextInput').value = targetText;
+    vmEnv.getEl('customTextInput').dispatchEvent('input');
+    vmEnv.getEl('applyCustomBtn').click();
+    await vmEnv.flushMicrotasks();
+
+    for (let i = 0; i < targetText.length; i++) {
+      nowMs += 150;
+      vmEnv.win.dispatchEvent('keydown', { key: targetText[i], preventDefault() {} });
+    }
+    await vmEnv.flushMicrotasks();
+    await vmEnv.flushMicrotasks();
+
+    // Force replay canvas render in desktop width (1280px)
+    const svgHtml = vmEnv.getEl('replaySvg').innerHTML;
+    assert.equal(svgHtml.includes('Steady breath'), false, `${tc.name}: desktop SVG must NEVER render Steady breath`);
+    assert.ok(svgHtml.includes('Breath unmeasured'), `${tc.name}: desktop SVG must render Breath unmeasured`);
+
+    const statsHtml = vmEnv.getEl('replayHeroStats').innerHTML;
+    assert.equal(statsHtml.includes('0 breath-holds'), false, `${tc.name}: hero stats must never claim 0 breath-holds`);
+    assert.ok(statsHtml.includes('Unmeasured'), `${tc.name}: hero stats must display Unmeasured`);
+
+    assert.ok(
+      vmEnv.getEl('drillKicker').textContent.includes('BREATH UNMEASURED'),
+      `${tc.name}: zero-typo caption must note BREATH UNMEASURED`
+    );
+    assert.ok(
+      vmEnv.getEl('drillPhraseQuote').textContent.toLowerCase().includes('breath was unmeasured'),
+      `${tc.name}: zero-typo description must state breath was unmeasured`
+    );
+  }
+});
+
+test('Honest Clear wipes Custom text + preview RAM runs (0 fetches), hides duplicate replay footer, hides Type to begin once typing starts, and highlights Continue Without Camera in preview', async () => {
+  // 1. Consent preview highlights Continue Without Camera as primary blue CTA
+  const consentVm = createStudioVm({ search: '?preview=consent' });
+  assert.equal(consentVm.getEl('keyboardOnlyBtn').className, 'btn-primary-studio');
+  assert.equal(consentVm.getEl('confirmCameraBtn').className, 'btn-secondary-studio');
+  assert.equal(consentVm.getEl('confirmCameraBtn').disabled, true);
+
+  const indexHtml = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
+  assert.ok(indexHtml.includes('Esc stops camera'), 'Consent must clarify Esc stops camera');
+  assert.equal(indexHtml.includes('Bounded release + RAM clear'), false, 'Consent must not conflate Esc with RAM clear');
+
+  // 2. Preview Replay hides duplicate footer buttons, enables Clear after local run/custom, and wipes both cleanly with 0 fetches
+  let nowMs = 10000;
+  const replayVm = createStudioVm({ search: '?preview=replay', perfNowFn: () => nowMs });
+  assert.equal(replayVm.getEl('footerExportBtn').hidden, true);
+  assert.equal(replayVm.getEl('footerClearBtn').hidden, true);
+  assert.equal(replayVm.getEl('clearSessionBtn').disabled, true, 'Untouched preview has nothing in RAM yet');
+
+  // Run a clean local keyboard attempt from Sample Preview
+  replayVm.getEl('drillPhraseBtn').click();
+  const targetLine = 'const stable = batch.filter((f) => f.ok && f.deltaMs <= 42);';
+  // Typing started -> Type to begin must disappear immediately
+  replayVm.win.dispatchEvent('keydown', { key: targetLine[0], preventDefault() {} });
+  assert.equal(
+    replayVm.getEl('subcueText').innerHTML.includes('Type to begin'),
+    false,
+    'Type to begin must hide once typing has started'
+  );
+  for (let i = 1; i < targetLine.length; i++) {
+    nowMs += 120;
+    replayVm.win.dispatchEvent('keydown', { key: targetLine[i], preventDefault() {} });
+  }
+  await replayVm.flushMicrotasks();
+  await replayVm.flushMicrotasks();
+
+  assert.equal(replayVm.getEl('clearSessionBtn').disabled, false, 'Clear Session Data MUST enable once preview has local RAM runs');
+  assert.equal(replayVm.getEl('ramHistoryRail').hidden, false);
+
+  // Load Custom text in RAM too
+  replayVm.getEl('customTextInput').value = 'const customSnippet = (a, b) => a + b;';
+  replayVm.getEl('customTextInput').dispatchEvent('input');
+  replayVm.getEl('applyCustomBtn').click();
+  assert.equal(replayVm.getEl('footerClearBtn').disabled, false, 'Footer Clear MUST enable once Custom text is in RAM');
+
+  // Click Clear Session Data -> wipes Custom text, RAM runs, and emits 0 server fetches
+  await replayVm.getEl('footerClearBtn').click();
+  await replayVm.flushMicrotasks();
+  assert.equal(replayVm.getEl('customTextInput').value, '');
+  assert.equal(replayVm.getEl('ramHistoryRail').hidden, true);
+  assert.equal(replayVm.getEl('footerClearBtn').disabled, true);
+  assert.equal(replayVm.fetchCalls.length, 0, 'Preview local RAM clear must emit 0 server fetch calls');
+});
+
+test('Syntax weakness analyzer distinguishes parentheses vs punctuation custom code, displays typos/opportunities, withholds insufficient samples, and generates 3 fresh drill lines + separate unseen line', () => {
+  // Insufficient sample: <3 opportunities -> withheld
+  const tooFewOpps = createEmptyPatternProfile();
+  tooFewOpps.categories.parentheses = { opportunities: 2, typos: 2 };
+  const evalFewOpps = evaluateSyntaxWeaknesses(tooFewOpps);
+  assert.equal(evalFewOpps.withheld, true);
+  assert.equal(evalFewOpps.recommendedCategory, null);
+
+  // Insufficient sample: >=3 opportunities but <2 typos -> withheld
+  const tooFewTypos = createEmptyPatternProfile();
+  tooFewTypos.categories.parentheses = { opportunities: 8, typos: 1 };
+  const evalFewTypos = evaluateSyntaxWeaknesses(tooFewTypos);
+  assert.equal(evalFewTypos.withheld, true);
+  assert.equal(evalFewTypos.recommendedCategory, null);
+
+  // Custom Code A: repeated parentheses errors
+  const codeParens = 'const res = calc((a + b), (c * d), (e - f));';
+  const parenIndices = [];
+  for (let i = 0; i < codeParens.length; i++) {
+    if (classifySyntaxChar(codeParens, i) === 'parentheses') parenIndices.push(i);
+  }
+  assert.ok(parenIndices.length >= 6);
+  const runParens = analyzeRunSyntaxStats(
+    codeParens,
+    codeParens.split('').map((_, i) => ({ t: i * 0.1, cursor: i, wrong: parenIndices.slice(0, 3).includes(i) }))
+  );
+  const evalParens = evaluateSyntaxWeaknesses(runParens);
+  assert.equal(evalParens.withheld, false);
+  assert.equal(evalParens.recommendedCategory, 'parentheses');
+  assert.equal(evalParens.recommendedEntry.typos, 3);
+  assert.equal(evalParens.recommendedEntry.opportunities, parenIndices.length);
+
+  // Custom Code B: repeated colon/semicolon punctuation errors
+  const codePunct = 'let a: number = 1; let b: number = 2; let c: number = 3;';
+  const punctIndices = [];
+  for (let i = 0; i < codePunct.length; i++) {
+    if (classifySyntaxChar(codePunct, i) === 'colons_semicolons') punctIndices.push(i);
+  }
+  assert.ok(punctIndices.length >= 6);
+  const runPunct = analyzeRunSyntaxStats(
+    codePunct,
+    codePunct.split('').map((_, i) => ({ t: i * 0.1, cursor: i, wrong: punctIndices.slice(0, 4).includes(i) }))
+  );
+  const evalPunct = evaluateSyntaxWeaknesses(runPunct);
+  assert.equal(evalPunct.withheld, false);
+  assert.equal(evalPunct.recommendedCategory, 'colons_semicolons');
+  assert.notEqual(evalParens.recommendedCategory, evalPunct.recommendedCategory);
+
+  // Generate 3 fresh targeted drill lines + 1 separate unseen verification line for each
+  for (const [cat, customSrc] of [['parentheses', codeParens], ['colons_semicolons', codePunct]]) {
+    const pack = generateSyntaxDrillPack(cat, { excludeTexts: [customSrc] });
+    assert.equal(pack.drillLines.length, 3);
+    assert.equal(new Set(pack.drillLines).size, 3, 'All 3 drill lines must be distinct');
+    assert.equal(pack.drillLines.includes(customSrc), false, 'Drill lines must be fresh, not Custom source');
+    assert.equal(pack.drillLines.includes(pack.verificationLine), false, 'Unseen verification line must be separate from drill lines');
+    assert.notEqual(pack.verificationLine, customSrc);
+    assert.ok(pack.verificationOpportunities >= 4, 'Verification line must contain >=4 target opportunities');
+  }
+});
+
+test('Strict Pattern-Only JSON (schemaVersion: 1) exports zero private fields and rejects invalid imports while preserving existing RAM state', async () => {
+  // 1. Export schema strictness
+  const profile = createEmptyPatternProfile();
+  profile.categories.parentheses = { opportunities: 10, typos: 4 };
+  profile.categories.colons_semicolons = { opportunities: 6, typos: 1 };
+  const payload = buildPatternExportPayload(profile);
+  const rawJson = JSON.stringify(payload);
+  const parsed = JSON.parse(rawJson);
+
+  assert.deepEqual(Object.keys(parsed).sort(), ['categories', 'schemaVersion']);
+  assert.equal(parsed.schemaVersion, 1);
+  assert.deepEqual(Object.keys(parsed.categories).sort(), [...SYNTAX_CATEGORY_KEYS].sort());
+  for (const key of SYNTAX_CATEGORY_KEYS) {
+    assert.deepEqual(Object.keys(parsed.categories[key]).sort(), ['opportunities', 'typos']);
+    assert.ok(Number.isInteger(parsed.categories[key].opportunities) && parsed.categories[key].opportunities >= 0);
+    assert.ok(Number.isInteger(parsed.categories[key].typos) && parsed.categories[key].typos >= 0);
+    assert.ok(parsed.categories[key].typos <= parsed.categories[key].opportunities);
+  }
+  assert.equal(validatePatternProfileJson(rawJson).ok, true);
+
+  // 2. Strict validator rejects every invalid / leaky / impossible payload
+  const badPayloads = [
+    '{not json',
+    '[]',
+    JSON.stringify({ schemaVersion: 2, categories: { parentheses: { opportunities: 4, typos: 2 } } }),
+    JSON.stringify({ schemaVersion: '1', categories: { parentheses: { opportunities: 4, typos: 2 } } }),
+    JSON.stringify({ schemaVersion: 1, categories: { parentheses: { opportunities: 4, typos: 2 } }, sourceCode: 'secret()' }),
+    JSON.stringify({ schemaVersion: 1, categories: { parentheses: { opportunities: 4, typos: 2 } }, timestamp: 1700000000 }),
+    JSON.stringify({ schemaVersion: 1, categories: { parentheses: { opportunities: 4, typos: 2 } }, pulseBpm: 72 }),
+    JSON.stringify({ schemaVersion: 1, categories: { parentheses: { opportunities: 4, typos: 2 } }, sessionId: 'abc' }),
+    JSON.stringify({ schemaVersion: 1, categories: {} }),
+    JSON.stringify({ schemaVersion: 1, categories: { unknown_cat: { opportunities: 4, typos: 2 } } }),
+    JSON.stringify({ schemaVersion: 1, categories: { parentheses: { opportunities: 4, typos: 2, positions: [1, 2] } } }),
+    JSON.stringify({ schemaVersion: 1, categories: { parentheses: { opportunities: 4.5, typos: 2 } } }),
+    JSON.stringify({ schemaVersion: 1, categories: { parentheses: { opportunities: 4, typos: -1 } } }),
+    JSON.stringify({ schemaVersion: 1, categories: { parentheses: { opportunities: 4, typos: 5 } } }),
+  ];
+  for (const bad of badPayloads) {
+    assert.equal(validatePatternProfileJson(bad).ok, false, `Expected rejection for payload: ${bad}`);
+  }
+
+  // 3. UI import rejection preserves existing in-memory session state completely untouched
+  let nowMs = 15000;
+  const vmEnv = createStudioVm({ perfNowFn: () => nowMs });
+  await vmEnv.flushMicrotasks();
+
+  // First record a real custom run with 3 parentheses typos so RAM has valid state
+  const customCode = 'const out = calc((a + b), (c + d), (e + f));';
+  vmEnv.getEl('customFmtCode').click();
+  vmEnv.getEl('customTextInput').value = customCode;
+  vmEnv.getEl('customTextInput').dispatchEvent('input');
+  vmEnv.getEl('applyCustomBtn').click();
+  await vmEnv.flushMicrotasks();
+
+  let parenHits = 0;
+  for (let i = 0; i < customCode.length; i++) {
+    nowMs += 110;
+    const isParen = customCode[i] === '(' || customCode[i] === ')';
+    const key = isParen && parenHits++ < 3 ? 'z' : customCode[i];
+    vmEnv.win.dispatchEvent('keydown', { key, preventDefault() {} });
+  }
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  const beforeGrid = vmEnv.getEl('weaknessCategoryGrid').innerHTML;
+  assert.ok(beforeGrid.includes('<strong>3</strong> / 8 typos'));
+
+  // Attempt invalid JSON import via patternFileInput
+  const fileInput = vmEnv.getEl('patternFileInput');
+  fileInput.files = [{ text: async () => JSON.stringify({ schemaVersion: 1, categories: { parentheses: { opportunities: 3, typos: 9 } } }) }];
+  fileInput.dispatchEvent('change');
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  assert.equal(vmEnv.getEl('replayPatternError').hidden, false, 'Rejected import must show error alert');
+  assert.equal(vmEnv.getEl('weaknessCategoryGrid').innerHTML, beforeGrid, 'Rejected import must preserve existing RAM stats untouched');
+  assert.equal(vmEnv.getEl('ramHistoryRail').hidden, false, 'Rejected import must preserve RAM history');
+});
+
+test('Return-tomorrow empty session: import pattern JSON -> 3 fresh drill lines -> separate unseen verification line renders Improved, Unchanged, Worse, and Incomplete honestly', async () => {
+  // 1. Direct unit check of honest Improved / Unchanged / Worse / Incomplete comparison
+  const base = { opportunities: 8, typos: 4 }; // 50.0%
+  const imp = compareVerificationAgainstBaseline('parentheses', base, { opportunities: 8, typos: 1 });
+  assert.equal(imp.outcome, 'improved');
+  assert.equal(imp.outcomeLabel, 'Improved');
+  assert.equal(imp.deltaPct, -37.5);
+
+  const tie = compareVerificationAgainstBaseline('parentheses', base, { opportunities: 8, typos: 4 });
+  assert.equal(tie.outcome, 'unchanged');
+  assert.equal(tie.outcomeLabel, 'Unchanged');
+  assert.equal(tie.deltaPct, 0);
+
+  const worse = compareVerificationAgainstBaseline('parentheses', base, { opportunities: 8, typos: 6 });
+  assert.equal(worse.outcome, 'worse');
+  assert.equal(worse.outcomeLabel, 'Worse');
+  assert.equal(worse.deltaPct, 25);
+
+  const inc = compareVerificationAgainstBaseline('parentheses', base, { opportunities: 2, typos: 0 }, { valid: false, completedChars: 20, expectedChars: 70 });
+  assert.equal(inc.comparable, false);
+  assert.equal(inc.status, 'incomplete_span');
+
+  // 2. End-to-end Day-2 empty session flow in VM for Improved, Unchanged, AND Worse
+  async function runTomorrowFlow(unseenTargetTypos) {
+    let nowMs = 30000;
+    const vmEnv = createStudioVm({ perfNowFn: () => nowMs });
+    await vmEnv.flushMicrotasks();
+
+    // Empty session opens Patterns dialog and imports yesterday's strict Pattern JSON (parentheses 4/8 = 50.0%)
+    vmEnv.getEl('openPatternsBtn').click();
+    assert.equal(vmEnv.getEl('patternDialog').open, true);
+    assert.equal(vmEnv.getEl('startPatternDrillBtn').disabled, true, 'Empty session starts withheld');
+
+    const yesterdayJson = JSON.stringify({
+      schemaVersion: 1,
+      categories: {
+        parentheses: { opportunities: 8, typos: 4 },
+        braces: { opportunities: 2, typos: 0 },
+        brackets: { opportunities: 0, typos: 0 },
+        arrows_ops: { opportunities: 4, typos: 0 },
+        colons_semicolons: { opportunities: 4, typos: 0 },
+        quotes: { opportunities: 0, typos: 0 },
+      },
+    });
+    const fileInput = vmEnv.getEl('patternFileInput');
+    fileInput.files = [{ text: async () => yesterdayJson }];
+    fileInput.dispatchEvent('change');
+    await vmEnv.flushMicrotasks();
+    await vmEnv.flushMicrotasks();
+
+    assert.equal(vmEnv.getEl('startPatternDrillBtn').disabled, false);
+    assert.ok(vmEnv.getEl('dialogDrillPreview').innerHTML.includes('Separate unseen verification line'));
+
+    // Start 3 fresh drill lines + 1 separate unseen verification line
+    const typedLines = [];
+    vmEnv.getEl('startPatternDrillBtn').click();
+
+    for (let step = 0; step < 4; step++) {
+      // Extract the exact line currently loaded in drillBanner/runway by reading runwayText via replay after or inspecting pack
+      const expectedLine = generateSyntaxDrillPack('parentheses', { seed: 0 })[step < 3 ? 'drillLines' : 'verificationLine'];
+      const lineStr = step < 3 ? expectedLine[step] : expectedLine;
+      typedLines.push(lineStr);
+
+      let parenSeen = 0;
+      for (let i = 0; i < lineStr.length; i++) {
+        nowMs += 110;
+        const ch = lineStr[i];
+        const isParen = ch === '(' || ch === ')';
+        const makeTypo = step === 3 && isParen && parenSeen++ < unseenTargetTypos;
+        vmEnv.win.dispatchEvent('keydown', { key: makeTypo ? 'Z' : ch, preventDefault() {} });
+      }
+      await vmEnv.flushMicrotasks();
+      await vmEnv.flushMicrotasks();
+
+      if (step < 3) {
+        assert.equal(vmEnv.getEl('replayStartPatternDrillBtn').disabled, false);
+        vmEnv.getEl('replayStartPatternDrillBtn').click();
+      }
+    }
+
+    assert.equal(new Set(typedLines).size, 4, '3 drill lines + 1 unseen verification line must all be distinct');
+    assert.equal(vmEnv.getEl('weaknessVerdictBox').hidden, false);
+    return vmEnv.getEl('weaknessVerdictBox').innerHTML;
+  }
+
+  // Baseline = 4/8 (50.0%). Unseen line 1 has 8 parentheses:
+  const htmlImproved = await runTomorrowFlow(1); // 1/8 = 12.5% -> Improved
+  assert.ok(htmlImproved.includes('Improved'), `Expected Improved verdict, got: ${htmlImproved}`);
+
+  const htmlUnchanged = await runTomorrowFlow(4); // 4/8 = 50.0% -> Unchanged
+  assert.ok(htmlUnchanged.includes('Unchanged'), `Expected Unchanged verdict, got: ${htmlUnchanged}`);
+
+  const htmlWorse = await runTomorrowFlow(6); // 6/8 = 75.0% -> Worse
+  assert.ok(htmlWorse.includes('Worse'), `Expected Worse verdict, got: ${htmlWorse}`);
+});
+
+test('Esc stops active camera FIRST when Pattern dialog is open, then closes modal', async () => {
+  const vmEnv = createStudioVm({
+    fetchImpl: async (url) => {
+      if (url === '/api/session/claim') {
+        return { ok: true, status: 200, async json() { return { ok: true, ownerToken: 'tok_esc_pat' }; } };
+      }
+      if (url === '/api/camera/start') {
+        return { ok: true, status: 200, async json() { return { ok: true, state: { cameraState: 'active', cameraActive: true, state: 'calm' } }; } };
+      }
+      if (url === '/api/camera/stop') {
+        return { ok: true, status: 200, async json() { return { ok: true, state: { cameraState: 'off', cameraActive: false, state: 'calm' } }; } };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    },
+  });
+  await vmEnv.flushMicrotasks();
+
+  vmEnv.getEl('consentCheck').checked = true;
+  vmEnv.getEl('consentCheck').dispatchEvent('change');
+  await vmEnv.getEl('confirmCameraBtn').click();
+  await vmEnv.flushMicrotasks();
+  assert.equal(vmEnv.doc.body.dataset.camera, 'on');
+
+  vmEnv.getEl('openPatternsBtn').click();
+  const patDlg = vmEnv.getEl('patternDialog');
+  assert.equal(patDlg.open, true);
+
+  const order = [];
+  const origClose = patDlg.close.bind(patDlg);
+  patDlg.close = () => {
+    order.push(`close(stopsSoFar=${vmEnv.fetchCalls.filter((c) => c.url === '/api/camera/stop').length})`);
+    origClose();
+  };
+
+  vmEnv.win.dispatchEvent('keydown', { key: 'Escape', preventDefault() {} });
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  assert.equal(patDlg.open, false);
+  assert.equal(order[0], 'close(stopsSoFar=1)');
+  assert.equal(vmEnv.doc.body.dataset.camera, 'off');
 });
 
 test('Public assets and source files contain zero forbidden internal strings, local paths, or external font CDNs', () => {

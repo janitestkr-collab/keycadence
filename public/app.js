@@ -341,6 +341,9 @@
         text: picked,
         startChar,
         endChar,
+        startLine: startLineIdx + 1,
+        endLine: endLineIdx + 1,
+        lineCount: endLineIdx - startLineIdx + 1,
         charLength: picked.length,
         wordCount: words.length,
         reason,
@@ -385,6 +388,9 @@
       text: sliceText,
       startChar,
       endChar,
+      startLine: 1,
+      endLine: 1,
+      lineCount: 1,
       charLength: sliceText.length,
       wordCount: endIdx - startIdx,
       reason,
@@ -393,24 +399,51 @@
     };
   }
 
-  function countNonIndentSpanChars(passageText, startChar, endChar, fallbackLen = 0) {
+  function getRequiredSpanCharIndices(passageText, startChar, endChar, fallbackLen = 0) {
     if (typeof passageText !== 'string' || !passageText.length) {
-      return Math.max(0, fallbackLen || endChar - startChar);
+      const len = Math.max(0, fallbackLen || endChar - startChar);
+      const fallback = [];
+      for (let i = 0; i < len; i++) fallback.push(startChar + i);
+      return fallback;
     }
-    const rawSlice = passageText.slice(Math.max(0, startChar), Math.min(passageText.length, endChar));
-    if (!rawSlice.length) return Math.max(0, fallbackLen);
-    // Code mode auto-indents leading spaces after '\n'
-    return rawSlice.replace(/\n[ ]+/g, '\n').length;
+    const safeStart = Math.max(0, Math.min(passageText.length, startChar));
+    const safeEnd = Math.max(safeStart, Math.min(passageText.length, endChar));
+    const required = [];
+    // Determine if safeStart begins inside leading auto-indent spaces immediately after a '\n'
+    let inAutoIndent = false;
+    if (safeStart > 0) {
+      let back = safeStart - 1;
+      while (back >= 0 && passageText[back] === ' ') back -= 1;
+      if (back >= 0 && passageText[back] === '\n') {
+        inAutoIndent = true;
+      }
+    }
+    for (let i = safeStart; i < safeEnd; i++) {
+      const ch = passageText[i];
+      if (inAutoIndent) {
+        if (ch === ' ') continue;
+        inAutoIndent = false;
+      }
+      required.push(i);
+      if (ch === '\n') {
+        inAutoIndent = true;
+      }
+    }
+    return required;
+  }
+
+  function countNonIndentSpanChars(passageText, startChar, endChar, fallbackLen = 0) {
+    return getRequiredSpanCharIndices(passageText, startChar, endChar, fallbackLen).length;
   }
 
   function sliceAttemptToSpan(attemptModel, span) {
     if (!attemptModel || attemptModel.isPreview || !span) {
-      return { valid: false, reason: 'no_baseline_span' };
+      return { valid: false, reason: 'no_baseline_span', completedChars: 0, expectedChars: 0 };
     }
     const startChar = Number(span.startChar);
     const endChar = Number(span.endChar);
     if (!Number.isFinite(startChar) || !Number.isFinite(endChar) || endChar <= startChar) {
-      return { valid: false, reason: 'invalid_span_range' };
+      return { valid: false, reason: 'invalid_span_range', completedChars: 0, expectedChars: 0 };
     }
 
     const timeline = Array.isArray(attemptModel.keyTimeline) ? attemptModel.keyTimeline : [];
@@ -427,16 +460,37 @@
       )
       .sort((a, b) => a.t - b.t);
 
-    const expectedChars = countNonIndentSpanChars(
+    const requiredIndices = getRequiredSpanCharIndices(
       attemptModel.passageText,
       startChar,
       endChar,
       typeof span.text === 'string' ? span.text.length : endChar - startChar
     );
-    const distinctCursors = new Set(spanEvents.map((ev) => ev.cursor)).size;
-    const minRequiredCursors = Math.max(2, Math.floor(expectedChars * 0.75));
-    if (spanEvents.length < 2 || distinctCursors < minRequiredCursors) {
-      return { valid: false, reason: 'incomplete_span' };
+    const expectedChars = requiredIndices.length;
+    const typedSet = new Set(spanEvents.map((ev) => ev.cursor));
+    let completedChars = 0;
+    if (typeof attemptModel.passageText === 'string' && attemptModel.passageText.length > 0) {
+      for (const reqIdx of requiredIndices) {
+        if (typedSet.has(reqIdx)) completedChars += 1;
+      }
+    } else {
+      completedChars = Math.min(expectedChars, typedSet.size);
+    }
+
+    // Require 100% full-span completion (excluding auto-indent) — NEVER accept partial spans
+    if (expectedChars < 1 || spanEvents.length < expectedChars || completedChars < expectedChars) {
+      return {
+        valid: false,
+        reason: 'incomplete_span',
+        startChar,
+        endChar,
+        startLine: typeof span.startLine === 'number' ? span.startLine : null,
+        endLine: typeof span.endLine === 'number' ? span.endLine : null,
+        lineCount: typeof span.lineCount === 'number' ? span.lineCount : 1,
+        completedChars,
+        expectedChars,
+        charLength: expectedChars,
+      };
     }
 
     const spanStartSec = spanEvents[0].t;
@@ -504,10 +558,15 @@
       valid: true,
       startChar,
       endChar,
+      startLine: typeof span.startLine === 'number' ? span.startLine : null,
+      endLine: typeof span.endLine === 'number' ? span.endLine : null,
+      lineCount: typeof span.lineCount === 'number' ? span.lineCount : 1,
       spanStartSec,
       spanEndSec,
       durationSec,
       actualDurationSec: durationSec,
+      completedChars,
+      expectedChars,
       charLength: expectedChars,
       typoCount,
       typos: spanTypos,
@@ -538,25 +597,63 @@
       span.endChar > span.startChar
     ) {
       const sliced1 = sliceAttemptToSpan(attempt1, span);
-      if (!sliced1.valid) return null;
-      base1 = sliced1;
-      sameSpan = true;
-      spanRange = {
-        startChar: sliced1.startChar,
-        endChar: sliced1.endChar,
-        charLength: sliced1.charLength,
-      };
-
       const a2Text = typeof attempt2.passageText === 'string' ? attempt2.passageText : '';
-      const a2SpanEnd = a2Text.length > 0 ? a2Text.length : sliced1.charLength;
+      const a2SpanEnd =
+        a2Text.length > 0
+          ? a2Text.length
+          : sliced1.expectedChars || countNonIndentSpanChars(attempt1.passageText, span.startChar, span.endChar);
       const sliced2 = sliceAttemptToSpan(attempt2, {
         startChar: 0,
         endChar: a2SpanEnd,
         text: a2Text,
+        startLine: span.startLine,
+        endLine: span.endLine,
+        lineCount: span.lineCount,
       });
-      if (sliced2.valid) {
-        base2 = sliced2;
+
+      const expectedSpanChars =
+        sliced1.expectedChars ||
+        sliced2.expectedChars ||
+        countNonIndentSpanChars(attempt1.passageText, span.startChar, span.endChar);
+      spanRange = {
+        startChar: span.startChar,
+        endChar: span.endChar,
+        charLength: expectedSpanChars,
+        startLine: typeof span.startLine === 'number' ? span.startLine : null,
+        endLine: typeof span.endLine === 'number' ? span.endLine : null,
+        lineCount: typeof span.lineCount === 'number' ? span.lineCount : 1,
+      };
+      sameSpan = true;
+
+      // Require BOTH Attempt 1 and Attempt 2 to complete 100% of target span before comparing
+      if (!sliced1.valid || !sliced2.valid) {
+        return {
+          comparable: false,
+          status: 'incomplete_span',
+          reason: 'Incomplete span',
+          sameSpan: true,
+          spanRange,
+          attempt1: {
+            valid: Boolean(sliced1.valid),
+            completedChars: sliced1.completedChars || 0,
+            expectedChars: sliced1.expectedChars || expectedSpanChars,
+          },
+          attempt2: {
+            valid: Boolean(sliced2.valid),
+            completedChars: sliced2.completedChars || 0,
+            expectedChars: sliced2.expectedChars || expectedSpanChars,
+          },
+          duration: null,
+          typos: null,
+          speed: null,
+          accuracy: null,
+          peakPulseDelta: null,
+          breathHolds: null,
+        };
       }
+
+      base1 = sliced1;
+      base2 = sliced2;
     }
 
     const dur1 =
@@ -604,6 +701,8 @@
     const holds2 = Array.isArray(base2.holdZones) ? base2.holdZones.length : 0;
 
     return {
+      comparable: true,
+      status: 'complete',
       sameSpan,
       spanRange,
       duration:
@@ -1421,14 +1520,519 @@
     };
   }
 
+  /* ========================================================================
+     Personal Syntax-Weakness Analysis, Targeted Drills & Strict Pattern JSON
+     (Strictly privacy-safe: schemaVersion + integer category counts ONLY)
+     ======================================================================== */
+  const SYNTAX_CATEGORY_KEYS = Object.freeze([
+    'parentheses',
+    'braces',
+    'brackets',
+    'arrows_ops',
+    'colons_semicolons',
+    'quotes',
+  ]);
+  const SYNTAX_CATEGORY_SET = new Set(SYNTAX_CATEGORY_KEYS);
+  const PATTERN_SCHEMA_VERSION = 1;
+  const MIN_RECOMMEND_OPPORTUNITIES = 3;
+  const MIN_RECOMMEND_TYPOS = 2;
+
+  const SYNTAX_CATEGORY_META = Object.freeze({
+    parentheses: Object.freeze({ label: 'Parentheses', symbols: '()' }),
+    braces: Object.freeze({ label: 'Braces', symbols: '{}' }),
+    brackets: Object.freeze({ label: 'Brackets', symbols: '[]' }),
+    arrows_ops: Object.freeze({ label: 'Arrows & Ops', symbols: '=> -> <= >=' }),
+    colons_semicolons: Object.freeze({ label: 'Colons & Semicolons', symbols: ': ;' }),
+    quotes: Object.freeze({ label: 'Quotes', symbols: '"" \'\' ``' }),
+  });
+
+  const SYNTAX_DRILL_BANK = Object.freeze({
+    parentheses: Object.freeze({
+      drill: Object.freeze([
+        'const score = clamp(Math.round((raw + bias) * scale(rate)), 0, 100);',
+        'return formatRow(parseKey(line.trim()), (idx + 1), getLabel(mode));',
+        'const avg = sum(values.map((v) => Math.max(0, (v - min)))) / len;',
+        'if (isReady(state) && (hasToken(user) || isLocal(host))) run(job);',
+        'emit(buildEvent(now(), (step + 1), normalize(input.slice(0, 8))));',
+        'const pair = zip(keys.filter((k) => ok(k)), vals.map((v) => fix(v)));',
+      ]),
+      unseen: Object.freeze([
+        'const delta = round(Math.abs((nextVal - prevVal) / Math.max(1, base)));',
+        'return checkSpan(sliceRun(log, (start + 1)), verify(total(items)));',
+        'const peak = Math.max(0, calcRate(count(hits), Math.max(1, span)));',
+      ]),
+    }),
+    braces: Object.freeze({
+      drill: Object.freeze([
+        'const cfg = { mode: { strict: true }, retry: { max: 3, gap: 1 } };',
+        'const { host, meta: { env, tag } } = { host: 1, meta: { env: 2, tag: 3 } };',
+        'function pick({ id, range: { lo, hi } }) { return { id, span: { lo, hi } }; }',
+        'const patch = { user: { role: 1 }, flags: { dry: true }, next: {} };',
+        'for (const { key, val } of list) { out[key] = { raw: val, ok: true }; }',
+        'const tree = { root: { left: { n: 1 }, right: { n: 2 } }, depth: 2 };',
+      ]),
+      unseen: Object.freeze([
+        'const snap = { stats: { wpm: 72, acc: 98 }, drill: { step: 4 } };',
+        'function wrap({ a, b }) { return { first: { a }, second: { b } }; }',
+        'const plan = { phase: { id: 1 }, limits: { min: 2, max: 6 } };',
+      ]),
+    }),
+    brackets: Object.freeze({
+      drill: Object.freeze([
+        'const grid = [[1, 2], [3, 4], [5, 6]]; const cell = grid[1][0];',
+        'const [head, [mid, tail]] = [rows[0], [rows[1], rows[2]]];',
+        'out[idx] = [matrix[row][col], bounds[0], bounds[1]];',
+        'const pairs = [[a[0], b[0]], [a[1], b[1]], [a[2], b[2]]];',
+        'let [x, y] = [pts[0][0], pts[0][1]]; stack[top] = [x, y];',
+        'const view = [buf[lo], buf[mid], buf[hi]]; cache[slot] = view[0];',
+      ]),
+      unseen: Object.freeze([
+        'const [first, last] = [spans[0][0], spans[len - 1][1]];',
+        'buckets[key] = [scores[0], scores[1], [minIdx[0], maxIdx[0]]];',
+        'const mat = [[0, 1], [2, 3]]; result[0] = mat[1][1];',
+      ]),
+    }),
+    arrows_ops: Object.freeze({
+      drill: Object.freeze([
+        'const ok = (a, b) => a >= 0 && b <= 10 && a != b ? a + b : a - b;',
+        'const step = (x) => x > 1 && x < 9 ? x * 2 + 1 : x / 2 - 1;',
+        'fn norm(v: i32) -> i32 { if v >= 0 && v <= 5 { v + 1 } else { v - 1 } }',
+        'const gate = (n, m) => n != 0 && (m >= n || m <= 4) ? n * m : 0;',
+        'const rate = (ok, err) => ok + err > 0 ? err * 100 / (ok + err) : 0;',
+        'const pick = (a, b) => a <= b && b != 0 ? a + 1 : b - 1;',
+      ]),
+      unseen: Object.freeze([
+        'const cmp = (p, q) => p >= q && q != 0 ? p - q : q - p;',
+        'const bound = (x, hi) => x < 0 || x > hi ? hi / 2 : x + 1;',
+        'fn scale(n: f64) -> f64 { if n >= 1.0 && n <= 9.0 { n * 2.0 } else { n } }',
+      ]),
+    }),
+    colons_semicolons: Object.freeze({
+      drill: Object.freeze([
+        'const cfg: { host: string; port: number; tls: boolean } = init();',
+        'let a: number = 1; let b: number = 2; let c: number = 3;',
+        'type Row = { id: number; key: string; rate: number; ok: boolean };',
+        'const map: Record<string, number> = { min: 1, max: 9 }; return map;',
+        'let lo: number = 0; let hi: number = 8; const step: number = 2;',
+        'interface Span { start: number; end: number; lines: number; };',
+      ]),
+      unseen: Object.freeze([
+        'type Stat = { opp: number; err: number; pct: number; tag: string };',
+        'let x: number = 4; let y: number = 6; const sum: number = x + y;',
+        'const opts: { dry: boolean; mode: string; cap: number } = cfg;',
+      ]),
+    }),
+    quotes: Object.freeze({
+      drill: Object.freeze([
+        'const msg = "ok"; const tag = \'code\'; const out = `${tag}:${msg}`;',
+        'const keys = ["alpha", "beta", \'gamma\', \'delta\'];',
+        'const sql = "SELECT \'id\', \'rate\' FROM \'runs\'"; const sep = ",";',
+        'const map = { "a": \'one\', "b": \'two\', "c": \'three\' };',
+        'const note = `mode=\'${m}\' state="${s}"`; const end = "done";',
+        'const env = [\'dev\', \'qa\', "prod"]; const lbl = "ready";',
+      ]),
+      unseen: Object.freeze([
+        'const log = ["start", \'mid\', "end"]; const fmt = `${log[0]}:${log[2]}`;',
+        'const cfg = { \'host\': "local", \'mode\': "offline" };',
+        'const pair = [\'open\', "close", \'check\']; const ok = "yes";',
+      ]),
+    }),
+  });
+
+  function createEmptyPatternProfile() {
+    const categories = {};
+    for (const key of SYNTAX_CATEGORY_KEYS) {
+      categories[key] = { opportunities: 0, typos: 0 };
+    }
+    return { schemaVersion: PATTERN_SCHEMA_VERSION, categories };
+  }
+
+  function clonePatternProfile(profile) {
+    const out = createEmptyPatternProfile();
+    if (!profile || typeof profile !== 'object' || !profile.categories) return out;
+    for (const key of SYNTAX_CATEGORY_KEYS) {
+      const entry = profile.categories[key];
+      if (entry && typeof entry === 'object') {
+        const opp = Number.isSafeInteger(entry.opportunities) && entry.opportunities >= 0 ? entry.opportunities : 0;
+        const typ = Number.isSafeInteger(entry.typos) && entry.typos >= 0 ? Math.min(opp, entry.typos) : 0;
+        out.categories[key] = { opportunities: opp, typos: typ };
+      }
+    }
+    return out;
+  }
+
+  function hasAnyWeaknessStats(profile) {
+    if (!profile || !profile.categories) return false;
+    return SYNTAX_CATEGORY_KEYS.some((k) => {
+      const c = profile.categories[k];
+      return Boolean(c && (c.opportunities > 0 || c.typos > 0));
+    });
+  }
+
+  function classifySyntaxChar(text, idx) {
+    if (typeof text !== 'string' || idx < 0 || idx >= text.length) return null;
+    const ch = text[idx];
+    if (ch === '(' || ch === ')') return 'parentheses';
+    if (ch === '{' || ch === '}') return 'braces';
+    if (ch === '[' || ch === ']') return 'brackets';
+    if (ch === ':' || ch === ';') return 'colons_semicolons';
+    if (ch === '"' || ch === "'" || ch === '`') return 'quotes';
+    if (
+      ch === '=' ||
+      ch === '>' ||
+      ch === '<' ||
+      ch === '!' ||
+      ch === '&' ||
+      ch === '|' ||
+      ch === '+' ||
+      ch === '*' ||
+      ch === '/' ||
+      ch === '%' ||
+      ch === '?'
+    ) {
+      return 'arrows_ops';
+    }
+    if (ch === '-') {
+      const prev = idx > 0 ? text[idx - 1] : '';
+      const next = idx + 1 < text.length ? text[idx + 1] : '';
+      if (next === '>' || next === '=' || prev === ' ' || next === ' ') {
+        return 'arrows_ops';
+      }
+    }
+    return null;
+  }
+
+  function analyzeRunSyntaxStats(passageText, keyTimeline = [], typos = []) {
+    const profile = createEmptyPatternProfile();
+    if (typeof passageText !== 'string' || !passageText.length) return profile;
+
+    const timeline = Array.isArray(keyTimeline) ? keyTimeline : [];
+    const typoList = Array.isArray(typos) ? typos : [];
+    const reachedPositions = new Set();
+    const wrongPositions = new Set();
+
+    if (timeline.length > 0) {
+      for (const ev of timeline) {
+        if (!ev || typeof ev.cursor !== 'number' || !Number.isInteger(ev.cursor)) continue;
+        if (ev.cursor < 0 || ev.cursor >= passageText.length) continue;
+        reachedPositions.add(ev.cursor);
+        if (ev.wrong) wrongPositions.add(ev.cursor);
+      }
+      for (const tp of typoList) {
+        if (!tp || typeof tp.cursor !== 'number' || !Number.isInteger(tp.cursor)) continue;
+        if (tp.cursor < 0 || tp.cursor >= passageText.length) continue;
+        reachedPositions.add(tp.cursor);
+        wrongPositions.add(tp.cursor);
+      }
+    } else {
+      const req = getRequiredSpanCharIndices(passageText, 0, passageText.length);
+      for (const idx of req) reachedPositions.add(idx);
+      for (const tp of typoList) {
+        if (!tp || typeof tp.cursor !== 'number' || !Number.isInteger(tp.cursor)) continue;
+        if (tp.cursor < 0 || tp.cursor >= passageText.length) continue;
+        reachedPositions.add(tp.cursor);
+        wrongPositions.add(tp.cursor);
+      }
+    }
+
+    for (const idx of reachedPositions) {
+      const cat = classifySyntaxChar(passageText, idx);
+      if (!cat) continue;
+      profile.categories[cat].opportunities += 1;
+      if (wrongPositions.has(idx)) {
+        profile.categories[cat].typos += 1;
+      }
+    }
+    return profile;
+  }
+
+  function mergePatternProfiles(baseProfile, deltaProfile) {
+    const merged = clonePatternProfile(baseProfile);
+    const delta = clonePatternProfile(deltaProfile);
+    for (const key of SYNTAX_CATEGORY_KEYS) {
+      merged.categories[key].opportunities += delta.categories[key].opportunities;
+      merged.categories[key].typos += delta.categories[key].typos;
+    }
+    return merged;
+  }
+
+  function evaluateSyntaxWeaknesses(profile) {
+    const clean = clonePatternProfile(profile);
+    const rows = SYNTAX_CATEGORY_KEYS.map((key) => {
+      const entry = clean.categories[key];
+      const meta = SYNTAX_CATEGORY_META[key];
+      const opportunities = entry.opportunities;
+      const typos = entry.typos;
+      const errorRate = opportunities > 0 ? +(typos / opportunities).toFixed(4) : 0;
+      const errorRatePct = opportunities > 0 ? +((typos / opportunities) * 100).toFixed(1) : 0;
+      const eligible = opportunities >= MIN_RECOMMEND_OPPORTUNITIES && typos >= MIN_RECOMMEND_TYPOS;
+      let insufficientReason = null;
+      if (!eligible) {
+        if (opportunities === 0) insufficientReason = 'No samples yet';
+        else if (opportunities < MIN_RECOMMEND_OPPORTUNITIES) {
+          insufficientReason = `Need >=${MIN_RECOMMEND_OPPORTUNITIES} opps (${opportunities}/${MIN_RECOMMEND_OPPORTUNITIES})`;
+        } else {
+          insufficientReason = `Need >=${MIN_RECOMMEND_TYPOS} typos (${typos}/${MIN_RECOMMEND_TYPOS})`;
+        }
+      }
+      return {
+        key,
+        label: meta.label,
+        symbols: meta.symbols,
+        opportunities,
+        typos,
+        errorRate,
+        errorRatePct,
+        eligible,
+        insufficientReason,
+      };
+    });
+
+    const eligibleRows = rows
+      .filter((r) => r.eligible)
+      .sort((a, b) => {
+        if (b.errorRate !== a.errorRate) return b.errorRate - a.errorRate;
+        if (b.typos !== a.typos) return b.typos - a.typos;
+        if (b.opportunities !== a.opportunities) return b.opportunities - a.opportunities;
+        return SYNTAX_CATEGORY_KEYS.indexOf(a.key) - SYNTAX_CATEGORY_KEYS.indexOf(b.key);
+      });
+
+    const recommended = eligibleRows.length > 0 ? eligibleRows[0] : null;
+    return {
+      categories: rows,
+      recommendedCategory: recommended ? recommended.key : null,
+      recommendedEntry: recommended,
+      withheld: !recommended,
+      withheldReason: recommended
+        ? null
+        : `Insufficient sample to recommend a weakness drill (requires >=${MIN_RECOMMEND_OPPORTUNITIES} opportunities and >=${MIN_RECOMMEND_TYPOS} typos in a category).`,
+    };
+  }
+
+  function generateSyntaxDrillPack(category, options = {}) {
+    if (!SYNTAX_CATEGORY_SET.has(category)) return null;
+    const bank = SYNTAX_DRILL_BANK[category];
+    const meta = SYNTAX_CATEGORY_META[category];
+    const rawExcludes = options && options.excludeTexts ? options.excludeTexts : [];
+    const excludeSet = new Set();
+    for (const item of rawExcludes) {
+      if (typeof item === 'string' && item.trim()) excludeSet.add(item.trim());
+    }
+    const seed = typeof options.seed === 'number' && Number.isFinite(options.seed) ? Math.abs(Math.floor(options.seed)) : 0;
+
+    const rotate = (list) => {
+      if (!list.length) return [];
+      const offset = seed % list.length;
+      return [...list.slice(offset), ...list.slice(0, offset)];
+    };
+
+    const drillCandidates = rotate(bank.drill).filter((line) => !excludeSet.has(line.trim()));
+    const drillLines = (drillCandidates.length >= 3 ? drillCandidates : rotate(bank.drill)).slice(0, 3);
+    const drillSet = new Set(drillLines.map((l) => l.trim()));
+
+    const unseenCandidates = rotate(bank.unseen).filter(
+      (line) => !excludeSet.has(line.trim()) && !drillSet.has(line.trim())
+    );
+    const verificationLine = unseenCandidates[0] || rotate(bank.unseen).find((l) => !drillSet.has(l.trim())) || bank.unseen[0];
+    const verificationOpportunities = analyzeRunSyntaxStats(verificationLine).categories[category].opportunities;
+
+    return {
+      category,
+      label: meta.label,
+      symbols: meta.symbols,
+      drillLines,
+      verificationLine,
+      verificationOpportunities,
+    };
+  }
+
+  function compareVerificationAgainstBaseline(category, baselineCategoryStats, verificationRunStats, completionInfo = null) {
+    if (!SYNTAX_CATEGORY_SET.has(category)) return null;
+    const meta = SYNTAX_CATEGORY_META[category];
+    if (completionInfo && completionInfo.valid === false) {
+      return {
+        comparable: false,
+        status: 'incomplete_span',
+        category,
+        label: meta.label,
+        outcome: 'incomplete',
+        outcomeLabel: 'Incomplete span',
+        completedChars: completionInfo.completedChars || 0,
+        expectedChars: completionInfo.expectedChars || 0,
+        baseline: null,
+        verification: null,
+        deltaPct: null,
+        summaryText: `Incomplete unseen verification span (${completionInfo.completedChars || 0}/${completionInfo.expectedChars || 0} chars) — finish the full line to compare against baseline.`,
+      };
+    }
+
+    const baseOpp = Math.max(0, Number(baselineCategoryStats && baselineCategoryStats.opportunities) || 0);
+    const baseTyp = Math.max(0, Math.min(baseOpp, Number(baselineCategoryStats && baselineCategoryStats.typos) || 0));
+    const verOpp = Math.max(0, Number(verificationRunStats && verificationRunStats.opportunities) || 0);
+    const verTyp = Math.max(0, Math.min(verOpp, Number(verificationRunStats && verificationRunStats.typos) || 0));
+
+    if (baseOpp < 1 || verOpp < 1) {
+      return {
+        comparable: false,
+        status: 'insufficient_sample',
+        category,
+        label: meta.label,
+        outcome: 'unmeasured',
+        outcomeLabel: 'Insufficient sample',
+        baseline: { opportunities: baseOpp, typos: baseTyp, errorRatePct: 0 },
+        verification: { opportunities: verOpp, typos: verTyp, errorRatePct: 0 },
+        deltaPct: null,
+        summaryText: `${meta.label} comparison unavailable — insufficient opportunities.`,
+      };
+    }
+
+    const basePct = +((baseTyp / baseOpp) * 100).toFixed(1);
+    const verPct = +((verTyp / verOpp) * 100).toFixed(1);
+    const deltaPct = +(verPct - basePct).toFixed(1);
+    const outcome = deltaPct < 0 ? 'improved' : deltaPct === 0 ? 'unchanged' : 'worse';
+    const outcomeLabel = outcome === 'improved' ? 'Improved' : outcome === 'unchanged' ? 'Unchanged' : 'Worse';
+    const deltaSign = deltaPct > 0 ? '+' : '';
+
+    return {
+      comparable: true,
+      status: 'complete',
+      category,
+      label: meta.label,
+      outcome,
+      outcomeLabel,
+      baseline: {
+        opportunities: baseOpp,
+        typos: baseTyp,
+        errorRatePct: basePct,
+      },
+      verification: {
+        opportunities: verOpp,
+        typos: verTyp,
+        errorRatePct: verPct,
+      },
+      deltaPct,
+      summaryText: `${meta.label}: ${basePct.toFixed(1)}% (${baseTyp}/${baseOpp}) → ${verPct.toFixed(1)}% (${verTyp}/${verOpp}) · ${deltaSign}${deltaPct.toFixed(1)} pts · ${outcomeLabel}`,
+    };
+  }
+
+  function buildPatternExportPayload(profile) {
+    const clean = clonePatternProfile(profile);
+    const categories = {};
+    for (const key of SYNTAX_CATEGORY_KEYS) {
+      const opp = clean.categories[key].opportunities;
+      const typ = Math.min(opp, clean.categories[key].typos);
+      categories[key] = { opportunities: opp, typos: typ };
+    }
+    return {
+      schemaVersion: PATTERN_SCHEMA_VERSION,
+      categories,
+    };
+  }
+
+  function isPlainObject(val) {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+    const proto = Object.getPrototypeOf(val);
+    return proto === Object.prototype || proto === null;
+  }
+
+  function validatePatternProfileJson(input) {
+    let parsed = input;
+    if (typeof input === 'string') {
+      const trimmed = input.trim();
+      if (!trimmed) {
+        return { ok: false, error: 'Pattern JSON file is empty.' };
+      }
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (_) {
+        return { ok: false, error: 'Invalid JSON syntax in pattern file.' };
+      }
+    }
+
+    if (!isPlainObject(parsed)) {
+      return { ok: false, error: 'Pattern JSON root must be a plain object.' };
+    }
+
+    const topKeys = Object.keys(parsed);
+    const allowedTop = new Set(['schemaVersion', 'categories']);
+    for (const k of topKeys) {
+      if (!allowedTop.has(k)) {
+        return { ok: false, error: `Rejected unknown top-level field "${k}". Only schemaVersion and categories are allowed.` };
+      }
+    }
+    if (!Object.prototype.hasOwnProperty.call(parsed, 'schemaVersion') || !Object.prototype.hasOwnProperty.call(parsed, 'categories')) {
+      return { ok: false, error: 'Pattern JSON must contain both "schemaVersion" and "categories".' };
+    }
+    if (typeof parsed.schemaVersion !== 'number' || !Number.isInteger(parsed.schemaVersion) || parsed.schemaVersion !== PATTERN_SCHEMA_VERSION) {
+      return { ok: false, error: `Unsupported schemaVersion "${String(parsed.schemaVersion)}" (expected integer ${PATTERN_SCHEMA_VERSION}).` };
+    }
+
+    if (!isPlainObject(parsed.categories)) {
+      return { ok: false, error: '"categories" must be a plain object.' };
+    }
+
+    const catKeys = Object.keys(parsed.categories);
+    if (catKeys.length === 0) {
+      return { ok: false, error: '"categories" must include at least one allowed syntax category.' };
+    }
+
+    const normalized = createEmptyPatternProfile();
+    const allowedInner = new Set(['opportunities', 'typos']);
+
+    for (const catKey of catKeys) {
+      if (!SYNTAX_CATEGORY_SET.has(catKey)) {
+        return { ok: false, error: `Rejected unknown syntax category "${catKey}".` };
+      }
+      const entry = parsed.categories[catKey];
+      if (!isPlainObject(entry)) {
+        return { ok: false, error: `Category "${catKey}" must be an object with integer opportunities and typos.` };
+      }
+      const innerKeys = Object.keys(entry);
+      for (const ik of innerKeys) {
+        if (!allowedInner.has(ik)) {
+          return { ok: false, error: `Rejected unknown field "${ik}" inside category "${catKey}".` };
+        }
+      }
+      if (!Object.prototype.hasOwnProperty.call(entry, 'opportunities') || !Object.prototype.hasOwnProperty.call(entry, 'typos')) {
+        return { ok: false, error: `Category "${catKey}" must specify both "opportunities" and "typos".` };
+      }
+      const opp = entry.opportunities;
+      const typ = entry.typos;
+      if (typeof opp !== 'number' || !Number.isSafeInteger(opp) || opp < 0) {
+        return { ok: false, error: `Category "${catKey}" opportunities must be a non-negative integer.` };
+      }
+      if (typeof typ !== 'number' || !Number.isSafeInteger(typ) || typ < 0) {
+        return { ok: false, error: `Category "${catKey}" typos must be a non-negative integer.` };
+      }
+      if (typ > opp) {
+        return { ok: false, error: `Category "${catKey}" typos (${typ}) cannot exceed opportunities (${opp}).` };
+      }
+      normalized.categories[catKey] = { opportunities: opp, typos: typ };
+    }
+
+    return { ok: true, profile: normalized };
+  }
+
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       buildReplayModel,
       sampleSeriesAt,
       extractRoughPhrase,
+      getRequiredSpanCharIndices,
       sliceAttemptToSpan,
       computeAttemptDelta,
       hasValidBreathMeasurement,
+      SYNTAX_CATEGORY_KEYS,
+      SYNTAX_CATEGORY_META,
+      classifySyntaxChar,
+      createEmptyPatternProfile,
+      analyzeRunSyntaxStats,
+      mergePatternProfiles,
+      evaluateSyntaxWeaknesses,
+      generateSyntaxDrillPack,
+      compareVerificationAgainstBaseline,
+      buildPatternExportPayload,
+      validatePatternProfileJson,
     };
   }
 
@@ -1881,6 +2485,16 @@
     rafRunning: false,
     mobileControlsOpen: false,
     lastBeforeInputAt: 0,
+    pasteHintText: '',
+
+    // Personal Syntax Weakness Profile & Return-Tomorrow Drill (RAM only)
+    weaknessProfile: createEmptyPatternProfile(),
+    importedPatternBaseline: null,
+    seenPassageTexts: new Set(),
+    weaknessDrillSession: null,
+    verificationResult: null,
+    patternErrorMsg: '',
+    patternSeed: 0,
 
     // In-memory 5-sprint RAM history rail (never persisted to disk)
     ramHistory: [],
@@ -1960,7 +2574,7 @@
     sprintCompleting: false,
     sprintFirstKeySent: false,
 
-    // Interactive Replay Cinema state
+    // Interactive Session Replay state
     replayModel: null,
     replayRenderedModel: null,
     scrubTimeSec: 0,
@@ -2106,6 +2720,9 @@
     consentDialog: document.getElementById('consentDialog'),
     consentCheck: document.getElementById('consentCheck'),
     openConsentBtn: document.getElementById('openConsentBtn'),
+    openPatternsBtn: document.getElementById('openPatternsBtn'),
+    footerPatternsBtn: document.getElementById('footerPatternsBtn'),
+    patternsNavDot: document.getElementById('patternsNavDot'),
     closeConsentBtn: document.getElementById('closeConsentBtn'),
     confirmCameraBtn: document.getElementById('confirmCameraBtn'),
     confirmCameraLabel: document.getElementById('confirmCameraLabel'),
@@ -2113,6 +2730,34 @@
     keyboardOnlyBtn: document.getElementById('keyboardOnlyBtn'),
     previewBadge: document.getElementById('previewBadge'),
     consentPreviewBadge: document.getElementById('consentPreviewBadge'),
+
+    weaknessCard: document.getElementById('weaknessCard'),
+    weaknessKicker: document.getElementById('weaknessKicker'),
+    weaknessRecommendation: document.getElementById('weaknessRecommendation'),
+    weaknessStatusPill: document.getElementById('weaknessStatusPill'),
+    weaknessVerdictBox: document.getElementById('weaknessVerdictBox'),
+    replayPatternError: document.getElementById('replayPatternError'),
+    replayPatternErrorText: document.getElementById('replayPatternErrorText'),
+    weaknessCategoryGrid: document.getElementById('weaknessCategoryGrid'),
+    replayStartPatternDrillBtn: document.getElementById('replayStartPatternDrillBtn'),
+    replayStartPatternDrillLabel: document.getElementById('replayStartPatternDrillLabel'),
+    replayExportPatternBtn: document.getElementById('replayExportPatternBtn'),
+    replayImportPatternBtn: document.getElementById('replayImportPatternBtn'),
+
+    patternDialog: document.getElementById('patternDialog'),
+    closePatternBtn: document.getElementById('closePatternBtn'),
+    dialogPatternStatusPill: document.getElementById('dialogPatternStatusPill'),
+    patternErrorBanner: document.getElementById('patternErrorBanner'),
+    patternErrorBannerText: document.getElementById('patternErrorBannerText'),
+    dialogVerificationBox: document.getElementById('dialogVerificationBox'),
+    dialogCategoryGrid: document.getElementById('dialogCategoryGrid'),
+    dialogRecommendationText: document.getElementById('dialogRecommendationText'),
+    dialogDrillPreview: document.getElementById('dialogDrillPreview'),
+    startPatternDrillBtn: document.getElementById('startPatternDrillBtn'),
+    startPatternDrillLabel: document.getElementById('startPatternDrillLabel'),
+    exportPatternJsonBtn: document.getElementById('exportPatternJsonBtn'),
+    importPatternJsonBtn: document.getElementById('importPatternJsonBtn'),
+    patternFileInput: document.getElementById('patternFileInput'),
 
     customPasteDialog: document.getElementById('customPasteDialog'),
     closeCustomBtn: document.getElementById('closeCustomBtn'),
@@ -2589,12 +3234,29 @@
       dom.drillBanner.hidden = !app.drillActive;
     }
     if (dom.drillBannerLabel && app.drillActive) {
-      if (app.drillAttemptNumber === 1 || !app.drillBaselineAttempt) {
+      if (app.weaknessDrillSession) {
+        const ws = app.weaknessDrillSession;
+        if (ws.stepIndex >= 3) {
+          dom.drillBannerLabel.textContent =
+            `UNSEEN VERIFICATION · ${ws.label.toUpperCase()} (${ws.symbols}) — Separate unseen line compared against baseline`;
+        } else {
+          dom.drillBannerLabel.textContent =
+            `SYNTAX DRILL · ${ws.label.toUpperCase()} (${ws.symbols}) · LINE ${ws.stepIndex + 1}/3 — Fresh targeted practice`;
+        }
+      } else if (app.drillAttemptNumber === 1 || !app.drillBaselineAttempt) {
+        const lineDesc =
+          app.drillSpan && app.drillSpan.lineCount > 1
+            ? `Lines ${app.drillSpan.startLine}–${app.drillSpan.endLine}`
+            : 'this exact line';
         dom.drillBannerLabel.textContent =
-          'KEYBOARD LINE PRACTICE · ATTEMPT 1 — Type this exact line once to set your clean baseline (zero sample metrics inherited)';
+          `KEYBOARD LINE PRACTICE · ATTEMPT 1 — Type ${lineDesc} completely to set your clean baseline (zero sample metrics inherited)`;
       } else {
+        const lineDesc =
+          app.drillSpan && app.drillSpan.lineCount > 1
+            ? `Lines ${app.drillSpan.startLine}–${app.drillSpan.endLine}`
+            : 'this exact line';
         dom.drillBannerLabel.textContent =
-          'SAME-LINE RETRY · ATTEMPT 2 — Compare time, typos, and cadence strictly on this exact line';
+          `SAME-SPAN RETRY · ATTEMPT 2 — Complete ${lineDesc} to compare time, WPM, and typos`;
       }
     }
     updateSprintClockMeta();
@@ -2703,8 +3365,17 @@
     if (previewMode) {
       dom.consentCheck.disabled = true;
       dom.confirmCameraBtn.disabled = true;
+      dom.confirmCameraBtn.className = 'btn-secondary-studio';
       setBtnLabel(dom.confirmCameraBtn, dom.confirmCameraLabel, 'Camera Disabled (Preview)');
+      if (dom.keyboardOnlyBtn) {
+        dom.keyboardOnlyBtn.className = 'btn-primary-studio';
+      }
       return;
+    }
+
+    dom.confirmCameraBtn.className = 'btn-primary-studio';
+    if (dom.keyboardOnlyBtn) {
+      dom.keyboardOnlyBtn.className = 'btn-secondary-studio';
     }
 
     dom.consentCheck.disabled = isCameraBusyOrActive || app.ownerConflict;
@@ -2851,6 +3522,20 @@
         app.cameraError && app.cameraError.message
           ? app.cameraError.message
           : 'Camera teardown unconfirmed';
+      const typingStarted = app.cursor > 0 || app.sprintStartMs !== null;
+      const idleOrActiveCue = app.pasteHintText
+        ? escapeHtml(app.pasteHintText)
+        : typingStarted
+          ? app.weaknessDrillSession
+            ? app.weaknessDrillSession.stepIndex >= 3
+              ? 'Unseen verification in progress — finish the full line to compare against baseline'
+              : 'Targeted syntax drill in progress — finish the full line for clean rhythm'
+            : app.drillActive
+              ? 'Complete the full span for an exact before/after comparison · Alt+R to restart'
+              : app.liveTypedCount >= 20 && !getTimedLimitSec()
+                ? 'Steady cadence active · Press Enter to finish early or Alt+R to restart'
+                : 'Steady cadence active · Enable Camera anytime for live breath &amp; pulse'
+          : 'Type to begin · Enable Camera anytime for live breath &amp; pulse cadence';
       dom.subcueText.innerHTML =
         app.cameraState === 'error'
           ? `Camera error: <strong>${escapeHtml(errDetail)}</strong> — click <strong>Retry Stop</strong> (<kbd>Esc</kbd>) or close server`
@@ -2858,7 +3543,7 @@
             ? 'Waiting for local SmartSpectra worker confirmation…'
             : app.cameraState === 'stopping'
               ? 'Waiting for confirmed camera hardware release…'
-              : 'Type to begin · Enable Camera anytime for live breath &amp; pulse cadence';
+              : idleOrActiveCue;
       dom.horizonDetail.textContent =
         app.cameraState === 'error'
           ? 'Camera error · teardown unconfirmed — retry Stop or close server'
@@ -2953,7 +3638,9 @@
       const model = getActiveReplayModel();
       renderReplayHeaderAndInsights(model);
       renderDrillAndDeltaSection(model);
+      renderWeaknessUI();
       renderRamHistoryRail();
+      syncSessionControlButtons();
       updateReplayTransportUI();
       updateTelemetryUI();
       requestAnimationFrame(() => {
@@ -2966,6 +3653,7 @@
     dom.typingStage.hidden = false;
     loadActivePassage();
     renderRunway();
+    syncSessionControlButtons();
     updateTelemetryUI();
     requestAnimationFrame(() => {
       updateCaretPosition();
@@ -3100,11 +3788,15 @@
 
   function resetFreshSprint(options = {}) {
     stopReplayPlayback();
+    app.pasteHintText = '';
     if (!options.keepDrill) {
       app.drillActive = false;
       app.drillText = '';
       app.drillAttemptNumber = 0;
       app.drillSpan = null;
+    }
+    if (!options.keepWeaknessDrill) {
+      app.weaknessDrillSession = null;
     }
     app.cursor = 0;
     app.wrongSet.clear();
@@ -3161,6 +3853,7 @@
     const wasDrill = app.drillActive;
     const completedDrillAttemptNum = app.drillAttemptNumber;
     const completedDrillSpan = app.drillSpan ? { ...app.drillSpan } : null;
+    const activeWeaknessDrill = app.weaknessDrillSession ? { ...app.weaknessDrillSession } : null;
     const completedPassage = getActiveText();
     const actualDurationSec = app.sprintStartMs
       ? +Math.max(0.2, (performance.now() - app.sprintStartMs) / 1000).toFixed(2)
@@ -3249,24 +3942,87 @@
           : null,
     };
     const model = buildReplayModel(exportData, replayInputTyping);
-    model.isDrillRetry = wasDrill && Boolean(app.drillBaselineAttempt);
-    model.isLinePracticeAttempt1 = wasDrill && !app.drillBaselineAttempt;
+    model.isDrillRetry = wasDrill && !activeWeaknessDrill && Boolean(app.drillBaselineAttempt);
+    model.isLinePracticeAttempt1 = wasDrill && !activeWeaknessDrill && !app.drillBaselineAttempt;
     model.drillSpan = completedDrillSpan;
 
-    if (wasDrill && app.drillBaselineAttempt) {
-      const computedDelta = computeAttemptDelta(app.drillBaselineAttempt, model, {
-        span: completedDrillSpan,
+    if (completedPassage && completedPassage.trim()) {
+      app.seenPassageTexts.add(completedPassage.trim());
+    }
+
+    const runSyntaxProfile = analyzeRunSyntaxStats(completedPassage, model.keyTimeline, model.typos);
+    let verificationOutcomeToast = null;
+
+    if (activeWeaknessDrill) {
+      model.isWeaknessDrill = true;
+      model.weaknessDrillStep = activeWeaknessDrill.stepIndex;
+      model.weaknessCategory = activeWeaknessDrill.category;
+      const lineCompletion = sliceAttemptToSpan(model, {
+        startChar: 0,
+        endChar: completedPassage.length,
+        text: completedPassage,
       });
-      app.lastAttemptDelta = computedDelta;
-      model.attemptDelta = computedDelta;
-      if (!computedDelta) {
-        model.isDrillRetry = false;
-        model.isLinePracticeAttempt1 = true;
+
+      if (activeWeaknessDrill.stepIndex >= 3) {
+        const verRes = compareVerificationAgainstBaseline(
+          activeWeaknessDrill.category,
+          activeWeaknessDrill.baselineStats,
+          runSyntaxProfile.categories[activeWeaknessDrill.category],
+          lineCompletion
+        );
+        app.verificationResult = verRes;
+        model.verificationResult = verRes;
+        if (lineCompletion.valid) {
+          app.weaknessProfile = mergePatternProfiles(app.weaknessProfile, runSyntaxProfile);
+          app.weaknessDrillSession = null;
+          verificationOutcomeToast = verRes ? `Unseen verification: ${verRes.outcomeLabel}` : 'Unseen verification complete';
+        } else {
+          // Keep Step 4 ready so user can retry the unseen line to 100% completion
+          app.weaknessDrillSession = { ...activeWeaknessDrill, stepIndex: 3 };
+          verificationOutcomeToast = 'Incomplete unseen line — finish 100% to compare against baseline';
+        }
+      } else {
+        if (lineCompletion.valid) {
+          app.weaknessProfile = mergePatternProfiles(app.weaknessProfile, runSyntaxProfile);
+          app.weaknessDrillSession = {
+            ...activeWeaknessDrill,
+            stepIndex: activeWeaknessDrill.stepIndex + 1,
+          };
+          verificationOutcomeToast =
+            activeWeaknessDrill.stepIndex === 2
+              ? 'Drill line 3/3 complete — ready for separate unseen verification line'
+              : `Drill line ${activeWeaknessDrill.stepIndex + 1}/3 complete — continue to line ${activeWeaknessDrill.stepIndex + 2}/3`;
+        } else {
+          app.weaknessDrillSession = { ...activeWeaknessDrill };
+          verificationOutcomeToast = `Drill line ${activeWeaknessDrill.stepIndex + 1}/3 incomplete — retry full line`;
+        }
       }
-    } else {
       app.lastAttemptDelta = null;
       app.drillBaselineAttempt = null;
+    } else {
+      // Accumulate syntax opportunities & typos across completed normal / Custom / line sprints
+      app.weaknessProfile = mergePatternProfiles(app.weaknessProfile, runSyntaxProfile);
+
+      if (wasDrill && app.drillBaselineAttempt) {
+        const computedDelta = computeAttemptDelta(app.drillBaselineAttempt, model, {
+          span: completedDrillSpan,
+        });
+        app.lastAttemptDelta = computedDelta;
+        model.attemptDelta = computedDelta;
+        if (!computedDelta) {
+          model.isDrillRetry = false;
+          model.isLinePracticeAttempt1 = true;
+        } else if (computedDelta.comparable === false) {
+          model.preservedDrillBaseline = app.drillBaselineAttempt;
+          model.preservedDrillSpan = completedDrillSpan;
+          model.isDrillRetry = true;
+        }
+      } else {
+        app.lastAttemptDelta = null;
+        app.drillBaselineAttempt = null;
+      }
     }
+
     app.drillActive = false;
     app.drillText = '';
     app.drillAttemptNumber = 0;
@@ -3294,12 +4050,16 @@
           ? `${syncErrorMessage} — showing typing-only summary`
           : 'Could not sync replay with local server — showing typing-only summary'
       );
+    } else if (verificationOutcomeToast) {
+      showToast(verificationOutcomeToast);
+    } else if (model.attemptDelta && model.attemptDelta.comparable === false) {
+      showToast('Incomplete span — complete the full span to compare Attempt 1 vs Attempt 2');
     } else if (model.attemptDelta) {
-      showToast('Attempt 2 complete — same-line Attempt 1 vs Attempt 2 comparison ready');
+      showToast('Attempt 2 complete — same-span Attempt 1 vs Attempt 2 comparison ready');
     } else if (model.isLinePracticeAttempt1 || completedDrillAttemptNum === 1) {
       showToast('Attempt 1 baseline recorded — click Retry This Line (Attempt 2) to compare');
     } else {
-      showToast('Sprint complete — Composure Replay ready');
+      showToast('Sprint complete — Session Replay ready');
     }
   }
 
@@ -3597,6 +4357,67 @@
     showToast('Keyboard fallback triggered — aura cleared');
   }
 
+  function hasLocalRamData() {
+    return Boolean(
+      app.ramHistory.length > 0 ||
+        Boolean(app.customText) ||
+        hasAnyWeaknessStats(app.weaknessProfile) ||
+        app.importedPatternBaseline !== null ||
+        app.drillBaselineAttempt !== null ||
+        app.weaknessDrillSession !== null ||
+        app.verificationResult !== null ||
+        Boolean(app.replayModel && !app.replayModel.isPreview)
+    );
+  }
+
+  function syncSessionControlButtons() {
+    const hasRam = hasLocalRamData();
+    const isReplay = app.state === 'replay';
+
+    if (previewMode) {
+      if (dom.exportJsonBtn) {
+        dom.exportJsonBtn.disabled = true;
+        dom.exportJsonBtn.hidden = true;
+      }
+      if (dom.footerExportBtn) {
+        dom.footerExportBtn.disabled = true;
+        dom.footerExportBtn.hidden = true;
+      }
+      if (dom.clearSessionBtn) {
+        dom.clearSessionBtn.disabled = !hasRam;
+        dom.clearSessionBtn.hidden = !hasRam;
+      }
+      if (dom.footerClearBtn) {
+        dom.footerClearBtn.disabled = !hasRam;
+        dom.footerClearBtn.hidden = isReplay || !hasRam;
+      }
+    } else {
+      if (dom.exportJsonBtn) {
+        dom.exportJsonBtn.disabled = false;
+        dom.exportJsonBtn.hidden = false;
+      }
+      if (dom.footerExportBtn) {
+        dom.footerExportBtn.disabled = false;
+        dom.footerExportBtn.hidden = isReplay;
+      }
+      if (dom.clearSessionBtn) {
+        dom.clearSessionBtn.disabled = false;
+        dom.clearSessionBtn.hidden = false;
+      }
+      if (dom.footerClearBtn) {
+        dom.footerClearBtn.disabled = false;
+        dom.footerClearBtn.hidden = isReplay;
+      }
+    }
+
+    if (dom.patternsNavDot) {
+      const evalRes = evaluateSyntaxWeaknesses(app.weaknessProfile);
+      dom.patternsNavDot.hidden = !Boolean(
+        evalRes.recommendedCategory || app.weaknessDrillSession || app.verificationResult
+      );
+    }
+  }
+
   function purgeClientSessionBuffersAndDom() {
     stopReplayPlayback();
     app.liveUpperTrace = [];
@@ -3619,6 +4440,13 @@
     app.lastAttemptDelta = null;
     app.activeRoughPhrase = null;
     app.customText = '';
+    app.pasteHintText = '';
+    app.weaknessProfile = createEmptyPatternProfile();
+    app.importedPatternBaseline = null;
+    app.seenPassageTexts = new Set();
+    app.weaknessDrillSession = null;
+    app.verificationResult = null;
+    app.patternErrorMsg = '';
     if (app.passageMode === 'custom') {
       app.passageMode = 'prose';
       syncModeTabUI();
@@ -3663,6 +4491,11 @@
     }
     if (dom.replayPhrasePreview) dom.replayPhrasePreview.textContent = '';
     if (dom.attemptDeltaPanel) dom.attemptDeltaPanel.hidden = true;
+    if (dom.weaknessCard) dom.weaknessCard.hidden = true;
+    if (dom.weaknessVerdictBox) dom.weaknessVerdictBox.hidden = true;
+    if (dom.dialogVerificationBox) dom.dialogVerificationBox.hidden = true;
+    if (dom.patternErrorBanner) dom.patternErrorBanner.hidden = true;
+    if (dom.replayPatternError) dom.replayPatternError.hidden = true;
     if (dom.ramHistoryRail) dom.ramHistoryRail.hidden = true;
     if (dom.ramHistoryChips) dom.ramHistoryChips.innerHTML = '';
     if (dom.insightTiming) dom.insightTiming.textContent = 'Timing alignment appears once a sprint completes.';
@@ -3673,12 +4506,28 @@
         '<span class="scrub-time">0.0s</span><span class="whisper-sep" aria-hidden="true">·</span><span>-- wpm</span><span class="whisper-sep" aria-hidden="true">·</span><span>-- bpm</span><span class="whisper-sep" aria-hidden="true">·</span><span>--</span>';
     }
     if (dom.customTextInput) dom.customTextInput.value = '';
+    if (dom.patternFileInput) dom.patternFileInput.value = '';
   }
 
   async function clearSessionData() {
     if (previewMode) {
-      showToast('Sample preview (offline) — clear disabled');
-      return false;
+      if (!hasLocalRamData()) {
+        showToast('Sample preview (offline) — no local RAM runs or custom text to clear');
+        return false;
+      }
+      purgeClientSessionBuffersAndDom();
+      app.localInteractiveSession = false;
+      if (previewMode === 'replay') {
+        app.replayModel = buildPreviewReplayModel();
+        app.scrubTimeSec = app.replayModel.initialScrubTimeSec;
+        showView('replay');
+      } else {
+        resetFreshSprint();
+      }
+      renderWeaknessUI();
+      syncSessionControlButtons();
+      showToast('Local RAM cleared (custom text, runs, and pattern stats wiped)');
+      return true;
     }
     try {
       const res = await fetch('/api/session/clear', {
@@ -3694,7 +4543,9 @@
       purgeClientSessionBuffersAndDom();
       resetFreshSprint();
       if (data.state) applyServerSnapshot(data.state);
-      showToast('Session RAM & browser buffers cleared (downloaded JSON files remain on disk)');
+      renderWeaknessUI();
+      syncSessionControlButtons();
+      showToast('Session RAM cleared — custom text, runs & patterns wiped (downloaded JSON files remain on disk)');
       return true;
     } catch (_) {
       showToast('Failed to clear session data — local server unreachable');
@@ -3813,12 +4664,51 @@
     }
   }
 
+  function isAnyModalOpen() {
+    return Boolean(
+      (dom.consentDialog && dom.consentDialog.open) ||
+        (dom.customPasteDialog && dom.customPasteDialog.open) ||
+        (dom.patternDialog && dom.patternDialog.open)
+    );
+  }
+
+  function isPasteLikeInput(inputType, text) {
+    if (
+      inputType === 'insertFromPaste' ||
+      inputType === 'insertFromPasteAsQuotation' ||
+      inputType === 'insertFromDrop' ||
+      inputType === 'insertFromYank'
+    ) {
+      return true;
+    }
+    if (typeof text === 'string' && text.length > 0) {
+      const normalized = text.replace(/\r\n?/g, '\n');
+      if (normalized.length > 16) return true;
+      if (normalized.length > 1 && normalized.includes('\n')) return true;
+    }
+    return false;
+  }
+
+  function rejectAnswerPaste(e) {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault();
+    if (dom.mobileInputBridge) dom.mobileInputBridge.value = '';
+    app.pasteHintText = 'Paste is disabled while typing — open Custom to paste your own passage.';
+    updateTelemetryUI();
+    showToast(app.pasteHintText);
+  }
+
   function handleMobileBeforeInput(e) {
     if (app.state === 'replay') return;
-    if ((dom.consentDialog && dom.consentDialog.open) || (dom.customPasteDialog && dom.customPasteDialog.open)) {
+    if (isAnyModalOpen()) {
       return;
     }
     const type = e && typeof e.inputType === 'string' ? e.inputType : '';
+    const data = e && typeof e.data === 'string' ? e.data : '';
+    if (isPasteLikeInput(type, data)) {
+      app.lastBeforeInputAt = performance.now();
+      rejectAnswerPaste(e);
+      return;
+    }
     if (type === 'deleteContentBackward') {
       if (typeof e.preventDefault === 'function') e.preventDefault();
       app.lastBeforeInputAt = performance.now();
@@ -3834,13 +4724,12 @@
       return;
     }
     if (
-      (type === 'insertText' || type === 'insertReplacementText' || type === 'insertFromPaste') &&
-      typeof e.data === 'string' &&
-      e.data.length > 0
+      (type === 'insertText' || type === 'insertReplacementText') &&
+      data.length > 0
     ) {
       if (typeof e.preventDefault === 'function') e.preventDefault();
       app.lastBeforeInputAt = performance.now();
-      handleSoftInputText(e.data);
+      handleSoftInputText(data);
       if (dom.mobileInputBridge) dom.mobileInputBridge.value = '';
     }
   }
@@ -3851,13 +4740,17 @@
       dom.mobileInputBridge.value = '';
       return;
     }
-    if ((dom.consentDialog && dom.consentDialog.open) || (dom.customPasteDialog && dom.customPasteDialog.open)) {
+    if (isAnyModalOpen()) {
       dom.mobileInputBridge.value = '';
       return;
     }
     const type = e && typeof e.inputType === 'string' ? e.inputType : '';
     const val = dom.mobileInputBridge.value || '';
     dom.mobileInputBridge.value = '';
+    if (isPasteLikeInput(type, val)) {
+      rejectAnswerPaste(e);
+      return;
+    }
     if (val.length > 0) {
       handleSoftInputText(val);
       return;
@@ -3874,9 +4767,12 @@
 
   function handleTypingKey(e) {
     // One-click camera stop switch (Esc) MUST stop/cancel any active camera/SDK capture FIRST
-    // even when Custom Paste or Consent modal is open, then close any open modal.
+    // even when Custom Paste, Patterns, or Consent modal is open, then close any open modal.
     if (e.key === 'Escape') {
       stopCameraOnEscapeFirst();
+      if (dom.patternDialog && dom.patternDialog.open) {
+        dom.patternDialog.close();
+      }
       if (dom.customPasteDialog && dom.customPasteDialog.open) {
         dom.customPasteDialog.close();
       }
@@ -3886,7 +4782,7 @@
       return;
     }
 
-    if ((dom.consentDialog && dom.consentDialog.open) || (dom.customPasteDialog && dom.customPasteDialog.open)) {
+    if (isAnyModalOpen()) {
       return;
     }
 
@@ -3985,6 +4881,7 @@
     const text = getActiveText();
     const expected = text[app.cursor];
     if (expected === undefined) return;
+    app.pasteHintText = '';
 
     const nowPerf = performance.now();
     const isSprintStart = !app.sprintStartMs;
@@ -4053,7 +4950,8 @@
 
     if (app.keyEvents.length > 200) app.keyEvents.shift();
 
-    // Sync passive timing metrics to local server (ZERO raw typed text transmitted or stored)
+    // Sync passive timing metrics to local server (ZERO raw typed text transmitted or stored;
+    // always transmit pre-input charIndex so client & server cursor boundaries match 1:1)
     if (!previewMode && app.ownerToken) {
       const markStart = !app.sprintFirstKeySent;
       app.sprintFirstKeySent = true;
@@ -4063,7 +4961,7 @@
         body: JSON.stringify({
           wpm: app.wpm > 0 ? app.wpm : null,
           isWrong,
-          cursor: app.cursor,
+          cursor: charIndex,
           acc: +app.acc.toFixed(1),
           sprintStart: markStart,
           mode: getApiPassageMode(),
@@ -4648,7 +5546,7 @@
   }
 
   /* ========================================================================
-     Interactive Replay Cinema (3-Lane Synced SVG + Playhead + Drill + RAM Rail)
+     Interactive Session Replay (3-Lane Synced SVG + Playhead + Drill + RAM Rail)
      ======================================================================== */
   function getActiveReplayModel() {
     if (previewMode === 'replay' && !app.localInteractiveSession) {
@@ -4714,7 +5612,7 @@
       } else if (holdsCount > 0) {
         const holdSummary = `${holdsCount} ${holdsCount === 1 ? 'hold' : 'holds'} (${model.holdZones[0].durationSec.toFixed(1)}s)`;
         parts.push(`<span class="is-amber">${holdSummary}</span>`);
-      } else if (model.breathMeasured) {
+      } else if (hasValidBreathMeasurement(model)) {
         parts.push('<span class="is-calm">0 breath-holds</span>');
       } else {
         parts.push('<span class="is-neutral">Breath: Unmeasured (no valid breath signal)</span>');
@@ -4758,15 +5656,28 @@
     if (dom.insightBlink) dom.insightBlink.innerHTML = model.insights.blinkHtml;
   }
 
+  function formatSpanRangeLabel(spanRange) {
+    if (!spanRange) return '';
+    const linePrefix =
+      spanRange.lineCount && spanRange.lineCount > 1 && spanRange.startLine && spanRange.endLine
+        ? `Lines ${spanRange.startLine}–${spanRange.endLine} · `
+        : '';
+    return `${linePrefix}Exact chars ${spanRange.startChar}..${spanRange.endChar} (${spanRange.charLength} chars)`;
+  }
+
   function renderDrillAndDeltaSection(model) {
     if (!model) return;
     let rough = extractRoughPhrase(model.passageText, model.typos, model.holdZones, model.keyTimeline);
     if (!rough && (model.isLinePracticeAttempt1 || model.isDrillRetry) && model.passageText) {
       const trimmedLine = model.passageText.trim();
+      const preserved = model.preservedDrillSpan || model.drillSpan || null;
       rough = {
         text: trimmedLine,
         startChar: 0,
         endChar: trimmedLine.length,
+        startLine: preserved && preserved.startLine ? preserved.startLine : 1,
+        endLine: preserved && preserved.endLine ? preserved.endLine : 1,
+        lineCount: preserved && preserved.lineCount ? preserved.lineCount : 1,
         charLength: trimmedLine.length,
         wordCount: trimmedLine.split(/\s+/).filter(Boolean).length,
         reason: 'same_line_retry',
@@ -4777,11 +5688,18 @@
     app.activeRoughPhrase = rough;
 
     if (dom.drillKicker && dom.drillPhraseQuote && dom.drillPhraseBtn) {
+      const treatAsCode = Boolean(rough && (rough.isCode || model.mode === 'code'));
+      const codeSpanNoun =
+        rough && treatAsCode
+          ? rough.lineCount > 1 && rough.startLine && rough.endLine
+            ? `ROUGH CODE LINES ${rough.startLine}–${rough.endLine}`
+            : 'ROUGH CODE LINE'
+          : rough
+            ? `${rough.wordCount}-WORD ROUGH WINDOW`
+            : '';
+
       if (rough && model.isPreview) {
-        const roughLabel = rough.isCode
-          ? 'ROUGH CODE LINE'
-          : `${rough.wordCount}-WORD ROUGH WINDOW`;
-        dom.drillKicker.textContent = `FOCUSED COMPOSURE DRILL · ${roughLabel}`;
+        dom.drillKicker.textContent = `FOCUSED COMPOSURE DRILL · ${codeSpanNoun}`;
         dom.drillPhraseQuote.textContent = rough.text;
         dom.drillPhraseBtn.hidden = false;
         dom.drillPhraseBtn.disabled = false;
@@ -4791,7 +5709,10 @@
           dom.replayNewSprintBtn.className = 'btn-secondary-studio';
         }
       } else if (rough && model.isLinePracticeAttempt1) {
-        dom.drillKicker.textContent = 'SAME-LINE BASELINE READY · ATTEMPT 1';
+        dom.drillKicker.textContent =
+          rough.lineCount > 1
+            ? `SAME-SPAN BASELINE READY · LINES ${rough.startLine}–${rough.endLine}`
+            : 'SAME-LINE BASELINE READY · ATTEMPT 1';
         dom.drillPhraseQuote.textContent = rough.text;
         dom.drillPhraseBtn.hidden = false;
         dom.drillPhraseBtn.disabled = false;
@@ -4801,10 +5722,7 @@
           dom.replayNewSprintBtn.className = 'btn-secondary-studio';
         }
       } else if (rough) {
-        const roughLabel = rough.isCode
-          ? 'ROUGH CODE LINE'
-          : `${rough.wordCount}-WORD ROUGH WINDOW`;
-        dom.drillKicker.textContent = `FOCUSED COMPOSURE DRILL · ${roughLabel}`;
+        dom.drillKicker.textContent = `FOCUSED COMPOSURE DRILL · ${codeSpanNoun}`;
         dom.drillPhraseQuote.textContent = rough.text;
         dom.drillPhraseBtn.hidden = false;
         dom.drillPhraseBtn.disabled = false;
@@ -4812,15 +5730,30 @@
         setBtnLabel(
           dom.drillPhraseBtn,
           dom.drillPhraseBtnLabel,
-          model.isDrillRetry ? 'Retry This Line Again' : 'Drill Rough Phrase'
+          model.attemptDelta && model.attemptDelta.comparable === false
+            ? 'Retry Full Span (Attempt 2)'
+            : model.isDrillRetry
+              ? 'Retry This Line Again'
+              : 'Drill Rough Phrase'
         );
         if (dom.replayNewSprintBtn) {
           dom.replayNewSprintBtn.className = 'btn-secondary-studio';
         }
       } else {
-        dom.drillKicker.textContent = 'CLEAN COMPOSURE SPRINT';
-        dom.drillPhraseQuote.textContent =
-          'Zero rough typo or breath-hold clusters detected. Start a fresh passage whenever ready.';
+        const breathMeasured = hasValidBreathMeasurement(model);
+        if (!model.cameraUsed) {
+          dom.drillKicker.textContent = 'CLEAN KEYBOARD SPRINT';
+          dom.drillPhraseQuote.textContent =
+            'Zero typos recorded in this keyboard-only sprint (breath unmeasured). Start a fresh passage whenever ready.';
+        } else if (breathMeasured) {
+          dom.drillKicker.textContent = 'CLEAN COMPOSURE SPRINT';
+          dom.drillPhraseQuote.textContent =
+            'Zero typos and zero breath-hold clusters detected across the measured trace. Start a fresh passage whenever ready.';
+        } else {
+          dom.drillKicker.textContent = 'ZERO-TYPO SPRINT · BREATH UNMEASURED';
+          dom.drillPhraseQuote.textContent =
+            'Zero typos recorded; breath was unmeasured during this sprint (no continuous valid chest trace). Start a fresh passage whenever ready.';
+        }
         dom.drillPhraseBtn.hidden = true;
         if (dom.replayNewSprintBtn) {
           dom.replayNewSprintBtn.className = 'btn-primary-studio';
@@ -4830,18 +5763,44 @@
 
     const delta = model.attemptDelta || null;
     if (dom.attemptDeltaPanel && dom.attemptDeltaGrid) {
-      if (delta) {
+      if (delta && delta.comparable === false) {
+        dom.attemptDeltaPanel.hidden = false;
+        const multiLineTag =
+          delta.spanRange && delta.spanRange.lineCount > 1
+            ? `LINES ${delta.spanRange.startLine}–${delta.spanRange.endLine}`
+            : 'INCOMPLETE SPAN';
+        if (dom.attemptDeltaKicker) {
+          dom.attemptDeltaKicker.textContent = `ATTEMPT 1 VS ATTEMPT 2 · ${multiLineTag}`;
+        }
+        if (dom.attemptDeltaScopeNote) {
+          dom.attemptDeltaScopeNote.textContent = formatSpanRangeLabel(delta.spanRange);
+        }
+        const a1 = delta.attempt1 || { valid: false, completedChars: 0, expectedChars: 0 };
+        const a2 = delta.attempt2 || { valid: false, completedChars: 0, expectedChars: 0 };
+        const detailMsg = !a2.valid
+          ? `Attempt 2 reached ${a2.completedChars} / ${a2.expectedChars} chars — finish the full span to compare time, WPM, and typos.`
+          : `Attempt 1 reached ${a1.completedChars} / ${a1.expectedChars} chars — finish the full span to compare time, WPM, and typos.`;
+        dom.attemptDeltaGrid.innerHTML = `
+          <div class="delta-cell delta-cell-wide">
+            <span class="delta-label">Same-Span Comparison</span>
+            <div class="delta-values is-neutral">Incomplete span</div>
+            <div class="delta-diff is-neutral">${escapeHtml(detailMsg)}</div>
+          </div>
+        `;
+      } else if (delta) {
         dom.attemptDeltaPanel.hidden = false;
         if (dom.attemptDeltaKicker) {
-          dom.attemptDeltaKicker.textContent = delta.sameSpan
-            ? 'ATTEMPT 1 VS ATTEMPT 2 · SAME LINE'
-            : 'ATTEMPT 1 VS ATTEMPT 2 DELTA';
+          if (delta.sameSpan && delta.spanRange && delta.spanRange.lineCount > 1) {
+            dom.attemptDeltaKicker.textContent = `ATTEMPT 1 VS ATTEMPT 2 · LINES ${delta.spanRange.startLine}–${delta.spanRange.endLine}`;
+          } else {
+            dom.attemptDeltaKicker.textContent = delta.sameSpan
+              ? 'ATTEMPT 1 VS ATTEMPT 2 · SAME LINE'
+              : 'ATTEMPT 1 VS ATTEMPT 2 DELTA';
+          }
         }
         if (dom.attemptDeltaScopeNote) {
           dom.attemptDeltaScopeNote.textContent =
-            delta.sameSpan && delta.spanRange
-              ? `Exact chars ${delta.spanRange.startChar}..${delta.spanRange.endChar} (${delta.spanRange.charLength} chars)`
-              : '';
+            delta.sameSpan && delta.spanRange ? formatSpanRangeLabel(delta.spanRange) : '';
         }
 
         const speedSign = delta.speed.delta >= 0 ? '+' : '';
@@ -4964,26 +5923,54 @@
       return;
     }
 
-    // If Attempt 1 was already a single-line practice or retry, compare directly against that exact line
-    if (currentModel.isLinePracticeAttempt1 || currentModel.isDrillRetry) {
-      const exactLine = currentModel.passageText || rough.text;
-      app.drillBaselineAttempt = currentModel;
+    // If Attempt 2 ended incomplete, retry against the preserved valid Attempt 1 baseline
+    if (currentModel.preservedDrillBaseline && currentModel.preservedDrillSpan) {
+      app.drillBaselineAttempt = currentModel.preservedDrillBaseline;
       app.drillActive = true;
-      app.drillText = exactLine;
-      app.drillIsCode = currentModel.mode === 'code';
+      app.drillText = currentModel.preservedDrillSpan.text || rough.text;
+      app.drillIsCode = Boolean(currentModel.preservedDrillSpan.isCode);
       app.drillAttemptNumber = 2;
-      app.drillSpan = {
-        text: exactLine,
-        startChar: 0,
-        endChar: exactLine.length,
-        isCode: currentModel.mode === 'code',
-      };
+      app.drillSpan = { ...currentModel.preservedDrillSpan };
       resetFreshSprint({ keepDrill: true });
-      showToast('Same-line Retry Attempt 2 ready — compare time & typos on this exact line');
+      showToast('Same-span Retry Attempt 2 ready — complete the full span to compare');
       return;
     }
 
-    // Full-passage Attempt 1 -> verify exact [startChar, endChar) slice before allowing direct Attempt 2 delta
+    // If Attempt 1 was already a single-line practice or retry, verify 100% completion before setting baseline
+    if (currentModel.isLinePracticeAttempt1 || currentModel.isDrillRetry) {
+      const exactLine = currentModel.passageText || rough.text;
+      const exactSpan = {
+        text: exactLine,
+        startChar: 0,
+        endChar: exactLine.length,
+        startLine: rough.startLine || 1,
+        endLine: rough.endLine || 1,
+        lineCount: rough.lineCount || 1,
+        isCode: currentModel.mode === 'code',
+      };
+      if (sliceAttemptToSpan(currentModel, exactSpan).valid) {
+        app.drillBaselineAttempt = currentModel;
+        app.drillActive = true;
+        app.drillText = exactLine;
+        app.drillIsCode = currentModel.mode === 'code';
+        app.drillAttemptNumber = 2;
+        app.drillSpan = exactSpan;
+        resetFreshSprint({ keepDrill: true });
+        showToast('Same-line Retry Attempt 2 ready — complete the full span to compare');
+      } else {
+        app.drillBaselineAttempt = null;
+        app.drillActive = true;
+        app.drillText = exactLine;
+        app.drillIsCode = currentModel.mode === 'code';
+        app.drillAttemptNumber = 1;
+        app.drillSpan = exactSpan;
+        resetFreshSprint({ keepDrill: true });
+        showToast('Attempt 1 was incomplete — finish the full span as Attempt 1 first');
+      }
+      return;
+    }
+
+    // Full-passage Attempt 1 -> verify exact [startChar, endChar) 100% completion before allowing Attempt 2 delta
     const sliced = sliceAttemptToSpan(currentModel, rough);
     if (sliced.valid) {
       app.drillBaselineAttempt = currentModel;
@@ -4995,12 +5982,15 @@
         text: rough.text,
         startChar: rough.startChar,
         endChar: rough.endChar,
+        startLine: rough.startLine || 1,
+        endLine: rough.endLine || 1,
+        lineCount: rough.lineCount || 1,
         isCode: Boolean(rough.isCode),
       };
       resetFreshSprint({ keepDrill: true });
-      showToast('Same-line Retry Attempt 2 ready — comparing strictly against that exact line');
+      showToast('Same-span Retry Attempt 2 ready — comparing strictly against that exact span');
     } else {
-      // Incomplete span in Attempt 1 -> run clean Attempt 1 -> Attempt 2 on this exact line
+      // Incomplete span in Attempt 1 -> run clean Attempt 1 -> Attempt 2 on this exact span
       app.drillBaselineAttempt = null;
       app.drillActive = true;
       app.drillText = rough.text;
@@ -5010,10 +6000,335 @@
         text: rough.text,
         startChar: 0,
         endChar: rough.text.length,
+        startLine: rough.startLine || 1,
+        endLine: rough.endLine || 1,
+        lineCount: rough.lineCount || 1,
         isCode: Boolean(rough.isCode),
       };
       resetFreshSprint({ keepDrill: true });
-      showToast('Attempt 1 span incomplete — typing this exact line fresh as Attempt 1');
+      showToast('Attempt 1 span incomplete — typing this exact span fresh as Attempt 1');
+    }
+  }
+
+  /* ========================================================================
+     Personal Syntax-Weakness UI, 3-Line Targeted Drill + Unseen Verification,
+     & Strict Pattern-Only JSON Export / Import
+     ======================================================================== */
+  function getActiveWeaknessEval() {
+    return evaluateSyntaxWeaknesses(app.weaknessProfile);
+  }
+
+  function renderCategoryGridHtml(evalRes) {
+    return evalRes.categories
+      .map((cat) => {
+        const isRec = evalRes.recommendedCategory === cat.key;
+        const ratePart =
+          cat.opportunities > 0 ? ` · <strong>${cat.errorRatePct.toFixed(1)}%</strong>` : '';
+        const note = isRec
+          ? 'Recommended focus'
+          : cat.eligible
+            ? 'Eligible weakness'
+            : cat.insufficientReason;
+        return `
+          <div class="weakness-cat-cell${isRec ? ' is-recommended' : ''}" data-category="${cat.key}">
+            <div class="weakness-cat-top">
+              <span class="weakness-cat-name">${escapeHtml(cat.label)}</span>
+              <span class="weakness-cat-sym">${escapeHtml(cat.symbols)}</span>
+            </div>
+            <div class="weakness-cat-stats"><strong>${cat.typos}</strong> / ${cat.opportunities} typos${ratePart}</div>
+            <span class="weakness-cat-note">${escapeHtml(note)}</span>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  function renderVerificationVerdictHtml(ver) {
+    if (!ver) return '';
+    if (ver.comparable === false) {
+      return `
+        <div class="weakness-verdict-head">
+          <span class="weakness-verdict-title">Unseen Verification · ${escapeHtml(ver.label)}</span>
+          <span class="weakness-verdict-badge">Incomplete span</span>
+        </div>
+        <div class="weakness-verdict-detail">${escapeHtml(ver.summaryText)}</div>
+      `;
+    }
+    const badgeCls =
+      ver.outcome === 'improved' ? 'is-improved' : ver.outcome === 'worse' ? 'is-worse' : '';
+    const sign = ver.deltaPct > 0 ? '+' : '';
+    return `
+      <div class="weakness-verdict-head">
+        <span class="weakness-verdict-title">Unseen Verification vs Baseline · ${escapeHtml(ver.label)}</span>
+        <span class="weakness-verdict-badge ${badgeCls}">${escapeHtml(ver.outcomeLabel)} (${sign}${ver.deltaPct.toFixed(1)} pts)</span>
+      </div>
+      <div class="weakness-verdict-detail">
+        Baseline: ${ver.baseline.errorRatePct.toFixed(1)}% (${ver.baseline.typos}/${ver.baseline.opportunities}) →
+        Unseen line: <strong>${ver.verification.errorRatePct.toFixed(1)}% (${ver.verification.typos}/${ver.verification.opportunities})</strong>
+      </div>
+    `;
+  }
+
+  function syncPatternErrorBanners() {
+    const hasErr = Boolean(app.patternErrorMsg);
+    if (dom.patternErrorBanner) {
+      dom.patternErrorBanner.hidden = !hasErr;
+      if (dom.patternErrorBannerText) dom.patternErrorBannerText.textContent = app.patternErrorMsg;
+    }
+    if (dom.replayPatternError) {
+      dom.replayPatternError.hidden = !hasErr;
+      if (dom.replayPatternErrorText) dom.replayPatternErrorText.textContent = app.patternErrorMsg;
+    }
+  }
+
+  function renderWeaknessUI() {
+    const evalRes = getActiveWeaknessEval();
+    const hasStats = hasAnyWeaknessStats(app.weaknessProfile);
+    const activeSession = app.weaknessDrillSession;
+    const ver = app.verificationResult;
+    const catHtml = renderCategoryGridHtml(evalRes);
+
+    const recSummaryHtml = activeSession
+      ? activeSession.stepIndex >= 3
+        ? `Drill complete (3/3) for <strong>${escapeHtml(activeSession.label)} (${escapeHtml(activeSession.symbols)})</strong> — run the separate unseen verification line to compare against baseline.`
+        : `Active <strong>${escapeHtml(activeSession.label)} (${escapeHtml(activeSession.symbols)})</strong> drill — Line ${activeSession.stepIndex}/3 complete. Continue to Line ${activeSession.stepIndex + 1}/3.`
+      : evalRes.recommendedEntry
+        ? `Top weakness: <strong>${escapeHtml(evalRes.recommendedEntry.label)} (${escapeHtml(evalRes.recommendedEntry.symbols)})</strong> at ${evalRes.recommendedEntry.typos}/${evalRes.recommendedEntry.opportunities} (${evalRes.recommendedEntry.errorRatePct.toFixed(1)}%). Ready for 3 fresh drill lines + 1 unseen verification line.`
+        : escapeHtml(evalRes.withheldReason);
+
+    const statusText = activeSession
+      ? activeSession.stepIndex >= 3
+        ? 'Step 4/4 · Unseen check'
+        : `Step ${activeSession.stepIndex + 1}/4 · Drill`
+      : ver && ver.comparable
+        ? `Unseen: ${ver.outcomeLabel}`
+        : evalRes.recommendedEntry
+          ? `Focus: ${evalRes.recommendedEntry.label}`
+          : 'Sample withheld';
+
+    const statusToneClass =
+      ver && ver.comparable
+        ? ver.outcome === 'improved'
+          ? 'is-good'
+          : ver.outcome === 'worse'
+            ? 'is-warn'
+            : ''
+        : evalRes.recommendedEntry || activeSession
+          ? 'is-ready'
+          : '';
+
+    const drillBtnLabel = activeSession
+      ? activeSession.stepIndex >= 3
+        ? 'Start Unseen Check (4/4)'
+        : `Continue Drill (${activeSession.stepIndex + 1}/3)`
+      : evalRes.recommendedEntry
+        ? `Drill ${evalRes.recommendedEntry.label} (3 + Unseen)`
+        : 'Need >=3 opps & >=2 typos';
+    const canStartDrill = Boolean(activeSession || evalRes.recommendedEntry);
+
+    // 1. Replay Weakness Card (hidden on pure untouched offline preview)
+    const showReplayCard = Boolean(
+      !(previewMode && !app.localInteractiveSession && !hasStats && !app.importedPatternBaseline && !ver && !app.patternErrorMsg) &&
+        (hasStats || app.importedPatternBaseline || activeSession || ver || app.ramHistory.length > 0 || app.patternErrorMsg)
+    );
+    if (dom.weaknessCard) {
+      dom.weaknessCard.hidden = !showReplayCard;
+    }
+    if (dom.weaknessCategoryGrid) dom.weaknessCategoryGrid.innerHTML = catHtml;
+    if (dom.weaknessRecommendation) dom.weaknessRecommendation.innerHTML = recSummaryHtml;
+    if (dom.weaknessStatusPill) {
+      dom.weaknessStatusPill.textContent = statusText;
+      dom.weaknessStatusPill.className = `weakness-status-pill ${statusToneClass}`.trim();
+    }
+    if (dom.weaknessVerdictBox) {
+      if (ver) {
+        dom.weaknessVerdictBox.hidden = false;
+        dom.weaknessVerdictBox.className = `weakness-verdict-box is-${ver.outcome || 'neutral'}`;
+        dom.weaknessVerdictBox.innerHTML = renderVerificationVerdictHtml(ver);
+      } else {
+        dom.weaknessVerdictBox.hidden = true;
+      }
+    }
+    if (dom.replayStartPatternDrillBtn) {
+      dom.replayStartPatternDrillBtn.disabled = !canStartDrill;
+      setBtnLabel(dom.replayStartPatternDrillBtn, dom.replayStartPatternDrillLabel, drillBtnLabel);
+    }
+
+    // 2. Pattern Dialog (always available even in empty Day-2 sessions)
+    if (dom.dialogCategoryGrid) dom.dialogCategoryGrid.innerHTML = catHtml;
+    if (dom.dialogRecommendationText) dom.dialogRecommendationText.innerHTML = recSummaryHtml;
+    if (dom.dialogPatternStatusPill) {
+      dom.dialogPatternStatusPill.textContent = statusText;
+      dom.dialogPatternStatusPill.className = `weakness-status-pill ${statusToneClass}`.trim();
+    }
+    if (dom.dialogVerificationBox) {
+      if (ver) {
+        dom.dialogVerificationBox.hidden = false;
+        dom.dialogVerificationBox.className = `weakness-verdict-box is-${ver.outcome || 'neutral'}`;
+        dom.dialogVerificationBox.innerHTML = renderVerificationVerdictHtml(ver);
+      } else {
+        dom.dialogVerificationBox.hidden = true;
+      }
+    }
+    if (dom.dialogDrillPreview) {
+      const targetCat = activeSession ? activeSession.category : evalRes.recommendedCategory;
+      if (targetCat) {
+        const previewPack =
+          activeSession && activeSession.pack
+            ? activeSession.pack
+            : generateSyntaxDrillPack(targetCat, {
+                excludeTexts: app.seenPassageTexts,
+                seed: app.patternSeed,
+              });
+        if (previewPack) {
+          dom.dialogDrillPreview.hidden = false;
+          dom.dialogDrillPreview.innerHTML = [
+            ...previewPack.drillLines.map((line) => `<li>${escapeHtml(line)}</li>`),
+            '<li class="is-unseen-mask">Separate unseen verification line (revealed only at Step 4)</li>',
+          ].join('');
+        } else {
+          dom.dialogDrillPreview.hidden = true;
+        }
+      } else {
+        dom.dialogDrillPreview.hidden = true;
+        dom.dialogDrillPreview.innerHTML = '';
+      }
+    }
+    if (dom.startPatternDrillBtn) {
+      dom.startPatternDrillBtn.disabled = !canStartDrill;
+      setBtnLabel(dom.startPatternDrillBtn, dom.startPatternDrillLabel, drillBtnLabel);
+    }
+
+    syncPatternErrorBanners();
+    syncSessionControlButtons();
+  }
+
+  function launchWeaknessDrillStep(session) {
+    if (!session || !session.pack) return;
+    const isUnseen = session.stepIndex >= 3;
+    const lineText = isUnseen
+      ? session.pack.verificationLine
+      : session.pack.drillLines[session.stepIndex];
+    if (!lineText) return;
+
+    if (previewMode) {
+      app.localInteractiveSession = true;
+      app.previewElapsedSec = null;
+      app.cameraState = 'off';
+      app.cameraOn = false;
+      startAnimationLoopIfNeeded();
+    }
+
+    app.weaknessDrillSession = session;
+    app.drillBaselineAttempt = null;
+    app.drillActive = true;
+    app.drillText = lineText;
+    app.drillIsCode = true;
+    app.drillAttemptNumber = session.stepIndex + 1;
+    app.drillSpan = {
+      text: lineText,
+      startChar: 0,
+      endChar: lineText.length,
+      startLine: 1,
+      endLine: 1,
+      lineCount: 1,
+      isCode: true,
+    };
+
+    if (dom.patternDialog && dom.patternDialog.open) {
+      dom.patternDialog.close();
+    }
+
+    resetFreshSprint({ keepDrill: true, keepWeaknessDrill: true });
+    showToast(
+      isUnseen
+        ? `Unseen ${session.label} verification line ready — complete 100% to compare against baseline`
+        : `${session.label} targeted drill line ${session.stepIndex + 1}/3 ready`
+    );
+  }
+
+  function startOrContinueWeaknessDrill() {
+    if (app.weaknessDrillSession) {
+      launchWeaknessDrillStep(app.weaknessDrillSession);
+      return;
+    }
+    const evalRes = getActiveWeaknessEval();
+    if (!evalRes.recommendedEntry) {
+      showToast(evalRes.withheldReason);
+      return;
+    }
+    const cat = evalRes.recommendedEntry.key;
+    const pack = generateSyntaxDrillPack(cat, {
+      excludeTexts: app.seenPassageTexts,
+      seed: app.patternSeed,
+    });
+    if (!pack) return;
+    app.patternSeed += 1;
+
+    // Use imported baseline if it contains opportunities for this category, else current pre-drill session baseline
+    const importedCat =
+      app.importedPatternBaseline &&
+      app.importedPatternBaseline.categories &&
+      app.importedPatternBaseline.categories[cat];
+    const useImported = Boolean(importedCat && importedCat.opportunities > 0);
+    const baselineStats = useImported
+      ? { opportunities: importedCat.opportunities, typos: importedCat.typos }
+      : {
+          opportunities: evalRes.recommendedEntry.opportunities,
+          typos: evalRes.recommendedEntry.typos,
+        };
+
+    app.verificationResult = null;
+    const session = {
+      category: cat,
+      label: pack.label,
+      symbols: pack.symbols,
+      baselineStats,
+      baselineSource: useImported ? 'imported' : 'session',
+      pack,
+      stepIndex: 0,
+    };
+    launchWeaknessDrillStep(session);
+  }
+
+  function exportPatternProfileJson() {
+    const payload = buildPatternExportPayload(app.weaknessProfile);
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'keycadence-syntax-patterns.json';
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Exported strict pattern-only JSON (counts only — 0 code, keys, or biometrics)');
+    return true;
+  }
+
+  function importPatternProfileFromText(rawText) {
+    const res = validatePatternProfileJson(rawText);
+    if (!res.ok) {
+      app.patternErrorMsg = res.error;
+      syncPatternErrorBanners();
+      showToast(`Pattern import rejected: ${res.error}`);
+      return false;
+    }
+    app.patternErrorMsg = '';
+    app.importedPatternBaseline = clonePatternProfile(res.profile);
+    app.weaknessProfile = mergePatternProfiles(app.weaknessProfile, res.profile);
+    app.weaknessDrillSession = null;
+    app.verificationResult = null;
+    renderWeaknessUI();
+    showToast('Pattern profile imported into RAM — ready for 3 fresh drill lines + unseen check');
+    return true;
+  }
+
+  function openPatternDialog() {
+    if (!dom.patternDialog) return;
+    renderWeaknessUI();
+    if (!dom.patternDialog.open && typeof dom.patternDialog.showModal === 'function') {
+      dom.patternDialog.showModal();
     }
   }
 
@@ -5308,18 +6623,23 @@
       // Left gutter lane labels on desktop
       if (!compact) {
         const typosLabel = `${model.typos.length} ${model.typos.length === 1 ? 'typo' : 'typos'}`;
+        const breathMeasured = hasValidBreathMeasurement(model);
         const holdSub =
           model.holdZones.length > 0
             ? `Hold ${model.holdZones[0].start.toFixed(1)}s–${model.holdZones[0].end.toFixed(1)}s`
-            : model.cameraUsed
-              ? 'Steady breath'
-              : 'Camera off';
+            : !model.cameraUsed
+              ? 'Camera off'
+              : breathMeasured
+                ? 'Steady breath'
+                : 'Breath unmeasured';
         const breathMetric =
-          model.cameraUsed && model.breathTrace.some((p) => p.norm !== null)
+          model.cameraUsed && breathMeasured
             ? typeof model.breathRateBpm === 'number' && Number.isFinite(model.breathRateBpm)
               ? `${model.breathRateBpm.toFixed(1)} br/m`
               : `${Math.round((model.breathCoverageRatio ?? 1) * 100)}% trace`
-            : '--';
+            : model.cameraUsed && (model.breathCoverageRatio || 0) > 0
+              ? `${Math.round((model.breathCoverageRatio || 0) * 100)}% trace`
+              : '--';
         const pulseMetric =
           model.cameraUsed && model.peakPulseDeltaBpm !== null
             ? `${formatSignedBpm(model.peakPulseDeltaBpm)} bpm`
@@ -5433,7 +6753,7 @@
           app.cameraState === 'error'
             ? 'Camera error — retry Stop (Esc) or close the local server'
             : model.cameraUsed
-              ? 'Breath trace was still calibrating during this sprint'
+              ? 'Breath unmeasured — no continuous valid chest trace captured'
               : 'Camera off — keyboard-only cadence replay';
         parts.push(
           `<text class="replay-empty-label" x="${padL + 6}" y="${((lane2Top + lane2Bot) * 0.5 + 4).toFixed(1)}">${escapeHtml(msg)}</text>`
@@ -5530,18 +6850,21 @@
     let breathLabel;
     let breathClass = '';
     const breathVal = m.evalBreath(t);
+    const breathMeasured = hasValidBreathMeasurement(m);
     if (!m.cameraUsed) {
       breathLabel = 'Keyboard-only';
     } else if (activeZone) {
       breathLabel = `Hold ${(t - activeZone.start).toFixed(1)}s`;
       breathClass = 'is-amber';
-    } else if (breathVal !== null) {
+    } else if (breathVal !== null && breathMeasured) {
       breathLabel = 'Smooth breath';
       breathClass = 'is-jade';
+    } else if (!breathMeasured) {
+      breathLabel = 'Breath unmeasured';
     } else if (m.breathTrace.some((p) => p && p.norm !== null)) {
       breathLabel = 'No breath sample';
     } else {
-      breathLabel = 'Breath calibrating';
+      breathLabel = 'Breath unmeasured';
     }
 
     if (dom.replayScrubReadout) {
@@ -5783,11 +7106,13 @@
     app.customText = raw.slice(0, 1200);
     app.passageMode = 'custom';
     app.drillActive = false;
+    app.weaknessDrillSession = null;
     syncModeTabUI();
     if (dom.customPasteDialog && dom.customPasteDialog.open) {
       dom.customPasteDialog.close();
     }
     resetFreshSprint();
+    syncSessionControlButtons();
     showToast('Custom text loaded in RAM — start typing');
   }
 
@@ -5842,6 +7167,8 @@
     if (dom.mobileInputBridge && e && e.target === dom.mobileInputBridge) return;
     handleMobileBeforeInput(e);
   });
+  dom.typingRunway.addEventListener('paste', rejectAnswerPaste);
+  dom.typingRunway.addEventListener('drop', rejectAnswerPaste);
 
   if (dom.mobileInputBridge) {
     dom.mobileInputBridge.addEventListener('beforeinput', (e) => {
@@ -5849,6 +7176,8 @@
       handleMobileBeforeInput(e);
     });
     dom.mobileInputBridge.addEventListener('input', handleMobileInput);
+    dom.mobileInputBridge.addEventListener('paste', rejectAnswerPaste);
+    dom.mobileInputBridge.addEventListener('drop', rejectAnswerPaste);
     dom.mobileInputBridge.addEventListener('focus', () => {
       if (dom.typingRunway && dom.typingRunway.classList) {
         dom.typingRunway.classList.add('is-bridge-focused');
@@ -5860,6 +7189,12 @@
       }
     });
   }
+
+  window.addEventListener('paste', (e) => {
+    if (app.state === 'replay' || isAnyModalOpen()) return;
+    if (e && e.target && (e.target === dom.customTextInput || e.target.id === 'customTextInput')) return;
+    rejectAnswerPaste(e);
+  });
 
   if (dom.mobileControlsToggle) {
     dom.mobileControlsToggle.addEventListener('click', () => {
@@ -6008,22 +7343,23 @@
   }
 
   // Feature-detected light-dismiss fallback for browsers without native dialog[closedby]
-  if (
-    typeof HTMLDialogElement !== 'undefined' &&
-    !('closedBy' in HTMLDialogElement.prototype) &&
-    dom.customPasteDialog
-  ) {
-    const isOutside = (e, dlg) => {
-      const r = dlg.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
+    const wireLightDismiss = (dlg) => {
+      if (!dlg) return;
+      const isOutside = (e) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      dlg.addEventListener('pointerdown', (e) => {
+        pressedOutside = isOutside(e);
+      });
+      dlg.addEventListener('pointerup', (e) => {
+        if (pressedOutside && isOutside(e)) dlg.close();
+      });
     };
-    let pressedOutside = false;
-    dom.customPasteDialog.addEventListener('pointerdown', (e) => {
-      pressedOutside = isOutside(e, dom.customPasteDialog);
-    });
-    dom.customPasteDialog.addEventListener('pointerup', (e) => {
-      if (pressedOutside && isOutside(e, dom.customPasteDialog)) dom.customPasteDialog.close();
-    });
+    wireLightDismiss(dom.customPasteDialog);
+    wireLightDismiss(dom.patternDialog);
   }
 
   function openConsentModal() {
@@ -6056,6 +7392,64 @@
       openConsentModal();
     }
   });
+
+  if (dom.openPatternsBtn) dom.openPatternsBtn.addEventListener('click', openPatternDialog);
+  if (dom.footerPatternsBtn) dom.footerPatternsBtn.addEventListener('click', openPatternDialog);
+  if (dom.closePatternBtn) {
+    dom.closePatternBtn.addEventListener('click', () => {
+      if (dom.patternDialog && dom.patternDialog.open) dom.patternDialog.close();
+    });
+  }
+  if (dom.patternDialog) {
+    dom.patternDialog.addEventListener('cancel', () => {
+      stopCameraOnEscapeFirst();
+    });
+  }
+  if (dom.startPatternDrillBtn) {
+    dom.startPatternDrillBtn.addEventListener('click', startOrContinueWeaknessDrill);
+  }
+  if (dom.replayStartPatternDrillBtn) {
+    dom.replayStartPatternDrillBtn.addEventListener('click', startOrContinueWeaknessDrill);
+  }
+  if (dom.exportPatternJsonBtn) {
+    dom.exportPatternJsonBtn.addEventListener('click', exportPatternProfileJson);
+  }
+  if (dom.replayExportPatternBtn) {
+    dom.replayExportPatternBtn.addEventListener('click', exportPatternProfileJson);
+  }
+  const triggerPatternFileImport = () => {
+    if (dom.patternFileInput) {
+      dom.patternFileInput.value = '';
+      if (typeof dom.patternFileInput.click === 'function') dom.patternFileInput.click();
+    }
+  };
+  if (dom.importPatternJsonBtn) {
+    dom.importPatternJsonBtn.addEventListener('click', triggerPatternFileImport);
+  }
+  if (dom.replayImportPatternBtn) {
+    dom.replayImportPatternBtn.addEventListener('click', triggerPatternFileImport);
+  }
+  if (dom.patternFileInput) {
+    dom.patternFileInput.addEventListener('change', async () => {
+      const files = dom.patternFileInput.files;
+      const file = files && files[0];
+      if (!file) return;
+      try {
+        const text =
+          typeof file.text === 'function'
+            ? await file.text()
+            : typeof file.content === 'string'
+              ? file.content
+              : '';
+        importPatternProfileFromText(text);
+      } catch (_) {
+        app.patternErrorMsg = 'Could not read pattern JSON file.';
+        syncPatternErrorBanners();
+        showToast(app.patternErrorMsg);
+      }
+      dom.patternFileInput.value = '';
+    });
+  }
 
   dom.openConsentBtn.addEventListener('click', openConsentModal);
   dom.closeConsentBtn.addEventListener('click', () => dom.consentDialog.close());
@@ -6179,11 +7573,8 @@
     if (previewMode) {
       if (dom.previewBadge) dom.previewBadge.hidden = false;
       if (dom.consentPreviewBadge) dom.consentPreviewBadge.hidden = false;
-      if (dom.exportJsonBtn) dom.exportJsonBtn.disabled = true;
-      if (dom.footerExportBtn) dom.footerExportBtn.disabled = true;
-      if (dom.clearSessionBtn) dom.clearSessionBtn.disabled = true;
-      if (dom.footerClearBtn) dom.footerClearBtn.disabled = true;
     }
+    syncSessionControlButtons();
 
     if (previewMode === 'calibrating') {
       const fx = PREVIEW_FIXTURES.calibrating;
@@ -6253,7 +7644,7 @@
       if (previewMode === 'consent') {
         openConsentModal();
       } else if (previewMode) {
-        showToast('Sample preview (offline) — read-only mode');
+        showToast('Sample preview (offline) — camera controls disabled');
       } else {
         claimSessionOwner();
       }

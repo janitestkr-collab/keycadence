@@ -471,14 +471,17 @@ class ComposureEngine {
         .map((s) => ({ t: +Math.max(0, s.t).toFixed(2), wpm: Math.round(s.wpm) }));
     }
     if (Array.isArray(summary.typos)) {
-      // Never retain or export raw typed characters — only timing, WPM, and cursor index
+      // Never retain or export raw typed characters — only timing, WPM, and pre-input charIndex cursor
       this.clientTyposFallback = summary.typos
         .filter((tp) => tp && typeof tp.t === 'number' && Number.isFinite(tp.t))
         .slice(-500)
         .map((tp) => ({
           t: +Math.max(0, tp.t).toFixed(2),
           wpm: typeof tp.wpm === 'number' && Number.isFinite(tp.wpm) ? Math.round(tp.wpm) : null,
-          cursor: typeof tp.cursor === 'number' ? tp.cursor : 0,
+          cursor:
+            typeof tp.cursor === 'number' && Number.isFinite(tp.cursor) && tp.cursor >= 0
+              ? Math.floor(tp.cursor)
+              : 0,
         }));
     }
 
@@ -1514,9 +1517,13 @@ class ComposureEngine {
       this.sprintMode = mode;
     }
 
-    // Privacy: NEVER store raw typed characters — record timing, cursor index, and error boolean only
+    // Privacy: NEVER store raw typed characters — record timing, pre-input charIndex cursor, and error boolean only
     const tSec = +this._elapsedSec(nowMs).toFixed(2);
-    this.keystrokes.push({ t: tSec, wrong: !!isWrong, cursor });
+    const safeCursor =
+      typeof cursor === 'number' && Number.isFinite(cursor) && cursor >= 0
+        ? Math.floor(cursor)
+        : 0;
+    this.keystrokes.push({ t: tSec, wrong: !!isWrong, cursor: safeCursor });
     if (this.keystrokes.length > 2000) this.keystrokes.shift();
 
     if (typeof acc === 'number' && Number.isFinite(acc)) {
@@ -1532,7 +1539,7 @@ class ComposureEngine {
       this.typos.push({
         t: tSec,
         wpm: typeof wpm === 'number' && Number.isFinite(wpm) && wpm > 0 ? Math.round(wpm) : null,
-        cursor,
+        cursor: safeCursor,
       });
       if (this.typos.length > 500) this.typos.shift();
     }
