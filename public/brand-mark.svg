@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" role="img" aria-label="KeyCadence brand mark">
+  <!-- Precision breath-caret tuning-fork emblem (acoustic fork + floating precision typing caret) -->
+  <path d="M6.5 4.75V10.75C6.5 13.85 8.95 16.25 12 16.25C15.05 16.25 17.5 13.85 17.5 10.75V4.75" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M12 16.25V20.75" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+  <path d="M12 3.5V12.25" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+  <circle cx="12" cy="20.85" r="1.1" fill="currentColor"/>
+</svg>

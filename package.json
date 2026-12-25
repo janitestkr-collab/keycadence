@@ -1,0 +1,19 @@
+{
+  "name": "keycadence",
+  "version": "1.0.0",
+  "description": "Bio-adaptive composure typing studio powered by Presage SmartSpectra",
+  "license": "MIT",
+  "author": "Daerim Lee (needpair)",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "start:offline": "node src/server.js --offline",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@smartspectra/node-sdk": "3.5.0"
+  }
+}

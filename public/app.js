@@ -1,0 +1,5486 @@
+/* ==========================================================================
+   KeyCadence — Bio-Adaptive Composure Typing Studio (Client Application)
+   Warm Paper Studio (default) + Obsidian Studio (1-click toggle)
+   Local SSE to src/server.js · Honest calibration · Explicit camera consent
+   Zero raw video/text stored · Zero external CDN dependencies
+   ========================================================================== */
+
+(() => {
+  'use strict';
+
+  /* ========================================================================
+     Pure Replay Series, Rough-Phrase & Attempt-Delta Helpers
+     (Shared between browser UI and Node unit tests — ZERO fixture references)
+     ======================================================================== */
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function sampleSeriesAt(samples, t, valueKey, maxGapSec = null) {
+    if (!Array.isArray(samples) || samples.length === 0) return null;
+    const isNum = (pt) => pt && typeof pt[valueKey] === 'number' && Number.isFinite(pt[valueKey]);
+    if (samples.length === 1) {
+      if (!isNum(samples[0])) return null;
+      return Math.abs(t - samples[0].t) <= 1e-6 ? samples[0][valueKey] : null;
+    }
+    if (t <= samples[0].t) {
+      if (!isNum(samples[0])) return null;
+      if (Math.abs(t - samples[0].t) <= 1e-6) return samples[0][valueKey];
+      if (maxGapSec !== null) return null;
+      return samples[0][valueKey];
+    }
+    const last = samples[samples.length - 1];
+    if (t >= last.t) {
+      if (!isNum(last)) return null;
+      if (Math.abs(t - last.t) <= 1e-6) return last[valueKey];
+      if (maxGapSec !== null) return null;
+      return last[valueKey];
+    }
+
+    let lo = 0;
+    let hi = samples.length - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (samples[mid].t <= t) lo = mid;
+      else hi = mid;
+    }
+    const a = samples[lo];
+    const b = samples[hi];
+    if (Math.abs(t - a.t) < 1e-6) return isNum(a) ? a[valueKey] : null;
+    if (Math.abs(t - b.t) < 1e-6) return isNum(b) ? b[valueKey] : null;
+    if (!isNum(a) || !isNum(b)) return null;
+    if (maxGapSec !== null && b.t - a.t > maxGapSec) return null;
+    const span = Math.max(1e-6, b.t - a.t);
+    const frac = Math.max(0, Math.min(1, (t - a.t) / span));
+    return a[valueKey] + (b[valueKey] - a[valueKey]) * frac;
+  }
+
+  function formatSignedBpm(val) {
+    return `${val >= 0 ? '+' : ''}${val.toFixed(1)}`;
+  }
+
+  function formatClockSec(sec) {
+    const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+    const mins = Math.floor(safe / 60);
+    const rem = safe - mins * 60;
+    const whole = Math.floor(rem);
+    const tenths = Math.floor((rem - whole) * 10);
+    return `${String(mins).padStart(2, '0')}:${String(whole).padStart(2, '0')}.${tenths}`;
+  }
+
+  function normalizeTimedSeries(arr, valueKeys, outKey, preserveBreaks = false) {
+    if (!Array.isArray(arr)) return [];
+    const keys = Array.isArray(valueKeys) ? valueKeys : [valueKeys];
+    const raw = [];
+    for (const item of arr) {
+      if (!item || typeof item.t !== 'number' || !Number.isFinite(item.t)) continue;
+      let val = null;
+      let sawNullBreak = item.gap === true || item.break === true;
+      for (const k of keys) {
+        if (typeof item[k] === 'number' && Number.isFinite(item[k])) {
+          val = item[k];
+          break;
+        }
+        if (item[k] === null) {
+          sawNullBreak = true;
+        }
+      }
+      if (val === null) {
+        if (preserveBreaks && sawNullBreak) {
+          raw.push({ t: Math.max(0, item.t), [outKey]: null, break: true });
+        }
+        continue;
+      }
+      raw.push({ t: Math.max(0, item.t), [outKey]: val });
+    }
+    raw.sort((a, b) => a.t - b.t);
+    if (!preserveBreaks) return raw;
+
+    const out = [];
+    for (const pt of raw) {
+      if (pt[outKey] === null) {
+        if (out.length > 0 && out[out.length - 1][outKey] !== null) {
+          out.push(pt);
+        }
+      } else {
+        out.push(pt);
+      }
+    }
+    return out;
+  }
+
+  function extractRoughPhrase(passageText, typos = [], holdZones = [], keyTimeline = []) {
+    const text = String(passageText || '').trim();
+    if (!text) return null;
+    const typoList = Array.isArray(typos) ? typos : [];
+    const holdList = Array.isArray(holdZones) ? holdZones : [];
+    const timeline = Array.isArray(keyTimeline) ? keyTimeline : [];
+
+    if (typoList.length === 0 && holdList.length === 0) return null;
+
+    let targetCursor = null;
+    let anchorSec = null;
+    let reason = 'typo_cluster';
+
+    // 1. Prefer first typo occurring inside a breath-hold zone
+    for (const z of holdList) {
+      const hit = typoList.find((tp) => tp.t >= z.start && tp.t <= z.end);
+      if (hit) {
+        targetCursor = typeof hit.cursor === 'number' ? hit.cursor : null;
+        anchorSec = hit.t;
+        reason = 'breath_hold_typo';
+        break;
+      }
+    }
+
+    // 2. Next prefer densest typo cluster
+    if (targetCursor === null && typoList.length > 0) {
+      let bestTypo = typoList[0];
+      let bestDensity = 0;
+      for (const tp of typoList) {
+        const nearby = typoList.filter((other) => Math.abs(other.t - tp.t) <= 3.5).length;
+        if (nearby > bestDensity) {
+          bestDensity = nearby;
+          bestTypo = tp;
+        }
+      }
+      targetCursor = typeof bestTypo.cursor === 'number' ? bestTypo.cursor : 0;
+      anchorSec = bestTypo.t;
+      reason = bestDensity > 1 ? 'typo_cluster' : 'typo_recovery';
+    }
+
+    // 3. Fall back to longest breath-hold mapped onto keyTimeline
+    if (targetCursor === null && holdList.length > 0) {
+      const longest = holdList.reduce((best, cur) =>
+        (cur.durationSec || cur.end - cur.start) > (best.durationSec || best.end - best.start) ? cur : best
+      );
+      anchorSec = longest.start;
+      reason = 'breath_hold';
+      if (timeline.length > 0) {
+        let closest = timeline[0];
+        let bestDist = Infinity;
+        for (const ev of timeline) {
+          const dist = Math.abs(ev.t - longest.start);
+          if (dist < bestDist) {
+            bestDist = dist;
+            closest = ev;
+          }
+        }
+        targetCursor = closest.cursor;
+      } else {
+        targetCursor = Math.floor(text.length * 0.45);
+      }
+    }
+
+    const clampedCursor = Math.max(0, Math.min(text.length - 1, targetCursor || 0));
+
+    // Multiline code: extract the exact rough line (trim leading indent, keep readable context)
+    if (text.includes('\n')) {
+      const lines = text.split('\n');
+      let offset = 0;
+      let targetLineIdx = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const lineEnd = offset + lines[i].length;
+        if (clampedCursor <= lineEnd || i === lines.length - 1) {
+          targetLineIdx = i;
+          break;
+        }
+        offset = lineEnd + 1;
+      }
+      let picked = lines[targetLineIdx].trim();
+      if (picked.length < 18 && targetLineIdx + 1 < lines.length) {
+        picked = `${picked}\n${lines[targetLineIdx + 1].trim()}`;
+      } else if (picked.length < 18 && targetLineIdx > 0) {
+        picked = `${lines[targetLineIdx - 1].trim()}\n${picked}`;
+      }
+      const words = picked.split(/\s+/).filter(Boolean);
+      return {
+        text: picked,
+        wordCount: words.length,
+        reason,
+        anchorSec,
+        isCode: true,
+      };
+    }
+
+    // Prose / single-line: extract a clean 6-12 word window centered around targetCursor
+    const wordTokens = [];
+    const re = /\S+/g;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      wordTokens.push({ word: m[0], start: m.index, end: m.index + m[0].length });
+    }
+    if (wordTokens.length === 0) return null;
+
+    let hitIdx = 0;
+    for (let i = 0; i < wordTokens.length; i++) {
+      if (clampedCursor >= wordTokens[i].start && clampedCursor <= wordTokens[i].end + 1) {
+        hitIdx = i;
+        break;
+      }
+      if (wordTokens[i].start > clampedCursor) {
+        hitIdx = Math.max(0, i - 1);
+        break;
+      }
+      hitIdx = i;
+    }
+
+    const targetLen = Math.min(wordTokens.length, Math.max(6, Math.min(10, wordTokens.length)));
+    let startIdx = Math.max(0, hitIdx - Math.floor(targetLen * 0.4));
+    let endIdx = Math.min(wordTokens.length, startIdx + targetLen);
+    if (endIdx - startIdx < targetLen) {
+      startIdx = Math.max(0, endIdx - targetLen);
+    }
+
+    const sliceText = text.slice(wordTokens[startIdx].start, wordTokens[endIdx - 1].end).trim();
+    return {
+      text: sliceText,
+      wordCount: endIdx - startIdx,
+      reason,
+      anchorSec,
+      isCode: false,
+    };
+  }
+
+  function computeAttemptDelta(attempt1, attempt2) {
+    if (!attempt1 || !attempt2) return null;
+    const wpm1 = Math.round(attempt1.finalWpm || 0);
+    const wpm2 = Math.round(attempt2.finalWpm || 0);
+    const acc1 = +(attempt1.finalAcc ?? 100).toFixed(1);
+    const acc2 = +(attempt2.finalAcc ?? 100).toFixed(1);
+
+    const hasPulse =
+      typeof attempt1.peakPulseDeltaBpm === 'number' &&
+      Number.isFinite(attempt1.peakPulseDeltaBpm) &&
+      typeof attempt2.peakPulseDeltaBpm === 'number' &&
+      Number.isFinite(attempt2.peakPulseDeltaBpm);
+
+    const hasHolds = Boolean(attempt1.cameraUsed && attempt2.cameraUsed);
+    const holds1 = Array.isArray(attempt1.holdZones) ? attempt1.holdZones.length : 0;
+    const holds2 = Array.isArray(attempt2.holdZones) ? attempt2.holdZones.length : 0;
+
+    return {
+      speed: { from: wpm1, to: wpm2, delta: wpm2 - wpm1 },
+      accuracy: { from: acc1, to: acc2, delta: +(acc2 - acc1).toFixed(1) },
+      peakPulseDelta: hasPulse
+        ? {
+            from: +attempt1.peakPulseDeltaBpm.toFixed(1),
+            to: +attempt2.peakPulseDeltaBpm.toFixed(1),
+            delta: +(attempt2.peakPulseDeltaBpm - attempt1.peakPulseDeltaBpm).toFixed(1),
+          }
+        : null,
+      breathHolds: hasHolds
+        ? { from: holds1, to: holds2, delta: holds2 - holds1 }
+        : null,
+    };
+  }
+
+  function buildReplayModel(exportData, typingData = {}) {
+    const exp = exportData && typeof exportData === 'object' ? exportData : {};
+    const typ = typingData && typeof typingData === 'object' ? typingData : {};
+    const isFallback = Boolean(typ.typingOnlyFallback);
+
+    const mode = exp.mode === 'code' || typ.mode === 'code' ? 'code' : 'prose';
+    const modeLabel = mode === 'code' ? 'Code' : 'Prose';
+
+    const expWpm = normalizeTimedSeries(exp.wpmSamples || exp.wpmHistory, 'wpm', 'wpm', false);
+    const typWpm = normalizeTimedSeries(typ.wpmSamples, 'wpm', 'wpm', false);
+    const wpmSamples = expWpm.length >= typWpm.length ? expWpm : typWpm;
+
+    const pulseDeltaSamples = normalizeTimedSeries(
+      exp.pulseDeltaSamples || exp.pulseHistory,
+      ['deltaBpm', 'delta'],
+      'deltaBpm',
+      true
+    );
+    const validPulseSamples = pulseDeltaSamples.filter(
+      (p) => typeof p.deltaBpm === 'number' && Number.isFinite(p.deltaBpm)
+    );
+
+    const rawBreath = normalizeTimedSeries(exp.breathTrace || exp.upperTrace, 'value', 'value', true);
+    let breathMin = Infinity;
+    let breathMax = -Infinity;
+    let validBreathCount = 0;
+    for (const p of rawBreath) {
+      if (typeof p.value === 'number' && Number.isFinite(p.value)) {
+        validBreathCount += 1;
+        if (p.value < breathMin) breathMin = p.value;
+        if (p.value > breathMax) breathMax = p.value;
+      }
+    }
+    const breathSpan = validBreathCount >= 2 ? Math.max(0.25, breathMax - breathMin) : 1;
+    const breathMid = validBreathCount >= 2 ? (breathMax + breathMin) / 2 : 0;
+    const breathTrace = rawBreath.map((p) =>
+      p.value === null
+        ? { t: p.t, value: null, norm: null, break: true }
+        : {
+            t: p.t,
+            value: p.value,
+            norm: ((p.value - breathMid) / (breathSpan * 0.5)) * 0.88,
+          }
+    );
+
+    const holdZones = Array.isArray(exp.holdZones)
+      ? exp.holdZones
+          .filter((z) => z && typeof z.start === 'number' && typeof z.end === 'number')
+          .map((z) => {
+            const start = +Math.max(0, z.start).toFixed(1);
+            const end = +Math.max(start, z.end).toFixed(1);
+            const durationSec =
+              typeof z.durationSec === 'number' && Number.isFinite(z.durationSec)
+                ? +Math.max(0, z.durationSec).toFixed(1)
+                : +Math.max(0, end - start).toFixed(1);
+            return {
+              start,
+              end,
+              durationSec,
+              clearedBy: z.clearedBy ?? null,
+              settleSec:
+                typeof z.settleSec === 'number' && Number.isFinite(z.settleSec)
+                  ? +z.settleSec.toFixed(1)
+                  : null,
+              label: `Breath-hold ${durationSec.toFixed(1)}s`,
+            };
+          })
+          .sort((a, b) => a.start - b.start)
+      : [];
+
+    const tensionCues = Array.isArray(exp.tensionCues)
+      ? exp.tensionCues
+          .filter((c) => c && typeof c.start === 'number' && typeof c.end === 'number')
+          .map((c) => {
+            const start = +Math.max(0, c.start).toFixed(1);
+            const end = +Math.max(start, c.end).toFixed(1);
+            const durationSec =
+              typeof c.durationSec === 'number' && Number.isFinite(c.durationSec)
+                ? +Math.max(0, c.durationSec).toFixed(1)
+                : +Math.max(0, end - start).toFixed(1);
+            return {
+              start,
+              end,
+              durationSec,
+              peakPulseDeltaBpm:
+                typeof c.peakPulseDeltaBpm === 'number' && Number.isFinite(c.peakPulseDeltaBpm)
+                  ? +c.peakPulseDeltaBpm.toFixed(1)
+                  : null,
+              clearedBy: c.clearedBy ?? null,
+            };
+          })
+          .sort((a, b) => a.start - b.start)
+      : [];
+
+    const exhaleResets = Array.isArray(exp.exhaleResets)
+      ? exp.exhaleResets
+          .filter((e) => e && typeof e.t === 'number' && Number.isFinite(e.t))
+          .map((e) => ({ t: +Math.max(0, e.t).toFixed(2), reason: e.reason || 'live_exhale' }))
+          .sort((a, b) => a.t - b.t)
+      : [];
+
+    const normalizeTypos = (list) =>
+      Array.isArray(list)
+        ? list
+            .filter((tp) => tp && typeof tp.t === 'number' && Number.isFinite(tp.t))
+            .map((tp) => ({
+              t: +Math.max(0, tp.t).toFixed(2),
+              wpm: typeof tp.wpm === 'number' && Number.isFinite(tp.wpm) ? Math.round(tp.wpm) : null,
+              cursor: typeof tp.cursor === 'number' ? tp.cursor : 0,
+            }))
+            .sort((a, b) => a.t - b.t)
+        : [];
+    const expTypos = normalizeTypos(exp.typos);
+    const typTypos = normalizeTypos(typ.typos);
+    const typos = expTypos.length >= typTypos.length ? expTypos : typTypos;
+
+    const blinks = Array.isArray(exp.blinks)
+      ? exp.blinks
+          .filter((bt) => typeof bt === 'number' && Number.isFinite(bt))
+          .map((bt) => +Math.max(0, bt).toFixed(2))
+          .sort((a, b) => a - b)
+      : [];
+
+    const blinkGaps = Array.isArray(exp.blinkGaps)
+      ? exp.blinkGaps
+          .filter((g) => g && typeof g.start === 'number' && typeof g.end === 'number')
+          .map((g) => {
+            const start = +Math.max(0, g.start).toFixed(2);
+            const end = +Math.max(start, g.end).toFixed(2);
+            const durationSec =
+              typeof g.durationSec === 'number' && Number.isFinite(g.durationSec)
+                ? +Math.max(0, g.durationSec).toFixed(1)
+                : +Math.max(0, end - start).toFixed(1);
+            return {
+              start,
+              end,
+              durationSec,
+              label: `${durationSec.toFixed(1)}s blink gap`,
+            };
+          })
+          .sort((a, b) => a.start - b.start)
+      : [];
+
+    const restingBaseBpm =
+      typeof exp.restingBaseBpm === 'number' && Number.isFinite(exp.restingBaseBpm)
+        ? +exp.restingBaseBpm.toFixed(1)
+        : null;
+
+    const cameraUsed = Boolean(
+      !isFallback &&
+        (exp.cameraUsed ||
+          typ.cameraUsed ||
+          restingBaseBpm !== null ||
+          validPulseSamples.length > 0 ||
+          validBreathCount > 0 ||
+          blinks.length > 0 ||
+          holdZones.length > 0 ||
+          tensionCues.length > 0)
+    );
+
+    let maxT = 0;
+    const bumpT = (v) => {
+      if (typeof v === 'number' && Number.isFinite(v) && v > maxT) maxT = v;
+    };
+    if (wpmSamples.length) bumpT(wpmSamples[wpmSamples.length - 1].t);
+    if (validPulseSamples.length) bumpT(validPulseSamples[validPulseSamples.length - 1].t);
+    if (breathTrace.length) bumpT(breathTrace[breathTrace.length - 1].t);
+    if (typos.length) bumpT(typos[typos.length - 1].t);
+    if (blinks.length) bumpT(blinks[blinks.length - 1]);
+    for (const z of holdZones) bumpT(z.end);
+    for (const c of tensionCues) bumpT(c.end);
+    for (const g of blinkGaps) bumpT(g.end);
+
+    const reportedDur =
+      typeof exp.durationSec === 'number' && Number.isFinite(exp.durationSec) && exp.durationSec > 0
+        ? exp.durationSec
+        : typeof typ.durationSec === 'number' && Number.isFinite(typ.durationSec) && typ.durationSec > 0
+          ? typ.durationSec
+          : maxT;
+    const actualDurationSec = +Math.max(maxT, reportedDur || 0).toFixed(1);
+    const durationSec = Math.max(1, actualDurationSec);
+
+    const finalWpm =
+      typeof exp.finalWpm === 'number' && Number.isFinite(exp.finalWpm)
+        ? Math.round(exp.finalWpm)
+        : typeof typ.finalWpm === 'number' && Number.isFinite(typ.finalWpm)
+          ? Math.round(typ.finalWpm)
+          : wpmSamples.length > 0
+            ? Math.round(wpmSamples[wpmSamples.length - 1].wpm)
+            : 0;
+
+    const finalAcc =
+      typeof exp.finalAcc === 'number' && Number.isFinite(exp.finalAcc)
+        ? +Math.max(0, Math.min(100, exp.finalAcc)).toFixed(1)
+        : typeof typ.finalAcc === 'number' && Number.isFinite(typ.finalAcc)
+          ? +Math.max(0, Math.min(100, typ.finalAcc)).toFixed(1)
+          : 100.0;
+
+    let peakPulseDeltaBpm = null;
+    if (validPulseSamples.length > 0) {
+      peakPulseDeltaBpm = validPulseSamples[0].deltaBpm;
+      for (const s of validPulseSamples) {
+        if (s.deltaBpm > peakPulseDeltaBpm) peakPulseDeltaBpm = s.deltaBpm;
+      }
+      peakPulseDeltaBpm = +peakPulseDeltaBpm.toFixed(1);
+    } else if (
+      cameraUsed &&
+      typeof exp.peakPulseDeltaBpm === 'number' &&
+      Number.isFinite(exp.peakPulseDeltaBpm) &&
+      restingBaseBpm !== null
+    ) {
+      peakPulseDeltaBpm = +exp.peakPulseDeltaBpm.toFixed(1);
+    }
+
+    const validBlinkObsSec =
+      typeof exp.validBlinkObsSec === 'number' && Number.isFinite(exp.validBlinkObsSec)
+        ? Math.max(0, exp.validBlinkObsSec)
+        : null;
+    const maxContinuousBlinkObsSec =
+      typeof exp.maxContinuousBlinkObsSec === 'number' && Number.isFinite(exp.maxContinuousBlinkObsSec)
+        ? Math.max(0, exp.maxContinuousBlinkObsSec)
+        : validBlinkObsSec;
+    let blinkRatePerMin = null;
+    if (cameraUsed) {
+      if (typeof exp.blinkRatePerMin === 'number' && Number.isFinite(exp.blinkRatePerMin)) {
+        blinkRatePerMin = +exp.blinkRatePerMin.toFixed(1);
+      } else if (
+        exp.blinkRatePerMin === undefined &&
+        blinks.length > 0 &&
+        validBlinkObsSec !== null &&
+        validBlinkObsSec >= 8.0 &&
+        maxContinuousBlinkObsSec !== null &&
+        maxContinuousBlinkObsSec >= 8.0
+      ) {
+        blinkRatePerMin = +((blinks.length / validBlinkObsSec) * 60).toFixed(1);
+      }
+    }
+
+    // Strict [z.start, z.end] typo matching
+    const leadTimes = [];
+    let primaryHold = null;
+    let primaryFirstTypo = null;
+    let typosDuringHolds = 0;
+
+    for (const tp of typos) {
+      if (holdZones.some((z) => tp.t >= z.start && tp.t <= z.end)) {
+        typosDuringHolds += 1;
+      }
+    }
+
+    for (const z of holdZones) {
+      const firstTypo = typos.find((tp) => tp.t >= z.start && tp.t <= z.end);
+      if (firstTypo) {
+        const lead = +Math.max(0, firstTypo.t - z.start).toFixed(1);
+        leadTimes.push(lead);
+        if (!primaryHold) {
+          primaryHold = z;
+          primaryFirstTypo = firstTypo;
+        }
+      }
+    }
+    if (!primaryHold && holdZones.length > 0) {
+      primaryHold = holdZones.reduce((best, cur) =>
+        cur.durationSec > best.durationSec ? cur : best
+      );
+    }
+
+    const typosInPrimaryHold = primaryHold
+      ? typos.filter((tp) => tp.t >= primaryHold.start && tp.t <= primaryHold.end)
+      : [];
+
+    let primaryPeakPulse = null;
+    if (primaryHold && validPulseSamples.length > 0) {
+      for (const s of validPulseSamples) {
+        if (s.t >= primaryHold.start && s.t <= primaryHold.end) {
+          if (!primaryPeakPulse || s.deltaBpm > primaryPeakPulse.deltaBpm) {
+            primaryPeakPulse = s;
+          }
+        }
+      }
+    }
+
+    const clearedHold =
+      (primaryHold && primaryHold.clearedBy ? primaryHold : null) ||
+      holdZones.find((z) => z.clearedBy) ||
+      null;
+    const liveExhaleHold =
+      (primaryHold && primaryHold.clearedBy === 'live_exhale' ? primaryHold : null) ||
+      holdZones.find((z) => z.clearedBy === 'live_exhale') ||
+      null;
+
+    let settledDeltaBpm = null;
+    let postExhaleWpm = null;
+    if (clearedHold) {
+      const settleT =
+        clearedHold.settleSec !== null ? clearedHold.end + clearedHold.settleSec : clearedHold.end + 4.0;
+      if (validPulseSamples.length > 0) {
+        const postPulse = validPulseSamples.filter(
+          (s) => s.t >= clearedHold.end && s.t <= settleT
+        );
+        if (postPulse.length > 0) {
+          settledDeltaBpm = +Math.min(...postPulse.map((s) => s.deltaBpm)).toFixed(1);
+        }
+      }
+      if (wpmSamples.length > 0) {
+        const postWpm = wpmSamples.filter(
+          (s) => s.t >= clearedHold.end + 1.0 && s.t <= clearedHold.end + 10.0
+        );
+        if (postWpm.length > 0) {
+          postExhaleWpm = Math.round(Math.max(...postWpm.map((s) => s.wpm)));
+        }
+      }
+    }
+
+    const leadTimeSec = leadTimes.length > 0 ? leadTimes[0] : null;
+    const minLeadSec = leadTimes.length > 0 ? Math.min(...leadTimes) : null;
+    const maxLeadSec = leadTimes.length > 0 ? Math.max(...leadTimes) : null;
+
+    const timingSequence = {
+      leadTimeSec,
+      minLeadSec,
+      maxLeadSec,
+      matchedHolds: leadTimes.length,
+      totalHolds: holdZones.length,
+      totalTypos: typos.length,
+      typosDuringHolds,
+      primaryHoldStartSec: primaryHold ? primaryHold.start : null,
+      primaryFirstTypoSec: primaryFirstTypo ? primaryFirstTypo.t : null,
+      primaryPulsePeakSec: primaryPeakPulse ? primaryPeakPulse.t : null,
+      primaryPulsePeakDeltaBpm: primaryPeakPulse ? +primaryPeakPulse.deltaBpm.toFixed(1) : null,
+      primaryExhaleSec: liveExhaleHold ? liveExhaleHold.end : null,
+      primarySettleSec:
+        liveExhaleHold
+          ? liveExhaleHold.settleSec
+          : clearedHold && clearedHold.clearedBy === 'keyboard_fallback'
+            ? clearedHold.settleSec
+            : null,
+    };
+
+    let breathValidCoverageSec = 0;
+    let segStartT = null;
+    let prevValidT = null;
+    for (const pt of breathTrace) {
+      if (pt.norm === null) {
+        if (segStartT !== null && prevValidT !== null) {
+          breathValidCoverageSec += Math.max(0, prevValidT - segStartT);
+        }
+        segStartT = null;
+        prevValidT = null;
+      } else {
+        if (prevValidT !== null && pt.t - prevValidT > 1.5) {
+          breathValidCoverageSec += Math.max(0, prevValidT - segStartT);
+          segStartT = pt.t;
+        } else if (segStartT === null) {
+          segStartT = pt.t;
+        }
+        prevValidT = pt.t;
+      }
+    }
+    if (segStartT !== null && prevValidT !== null) {
+      breathValidCoverageSec += Math.max(0, prevValidT - segStartT);
+    }
+    const breathCoverageRatio =
+      actualDurationSec > 0 ? Math.min(1, breathValidCoverageSec / actualDurationSec) : 0;
+    const hasFullBreathCoverage =
+      validBreathCount >= 3 && actualDurationSec > 0 && breathCoverageRatio >= 0.85;
+    const coveragePct = Math.round(breathCoverageRatio * 100);
+    const validCovSecStr = breathValidCoverageSec.toFixed(1);
+    const totalDurStr = actualDurationSec.toFixed(1);
+
+    let headlineHtml;
+    let headlineText;
+    if (isFallback) {
+      headlineHtml = `Typing-only fallback summary — <em>${finalWpm} wpm</em> at ${finalAcc.toFixed(1)}% accuracy (server replay sync failed).`;
+      headlineText = `Typing-only fallback summary — ${finalWpm} wpm at ${finalAcc.toFixed(1)}% accuracy (server replay sync failed).`;
+    } else if (!cameraUsed) {
+      if (typos.length === 0) {
+        headlineHtml = `Clean keyboard-only sprint — <em>${finalWpm} wpm</em> at ${finalAcc.toFixed(1)}% accuracy.`;
+        headlineText = `Clean keyboard-only sprint — ${finalWpm} wpm at ${finalAcc.toFixed(1)}% accuracy.`;
+      } else {
+        headlineHtml = `Keyboard-only sprint finished at <em>${finalWpm} wpm</em> with ${finalAcc.toFixed(1)}% accuracy.`;
+        headlineText = `Keyboard-only sprint finished at ${finalWpm} wpm with ${finalAcc.toFixed(1)}% accuracy.`;
+      }
+    } else if (holdZones.length === 0 && tensionCues.length > 0) {
+      const cue = tensionCues[0];
+      const cWord = tensionCues.length === 1 ? 'short tension cue' : 'short tension cues';
+      headlineHtml = `${tensionCues.length} ${cWord} (<em>${cue.durationSec.toFixed(1)}s</em>) cleared before reaching a 6s hold.`;
+      headlineText = `${tensionCues.length} ${cWord} (${cue.durationSec.toFixed(1)}s) cleared before reaching a 6s hold.`;
+    } else if (holdZones.length === 0) {
+      if (hasFullBreathCoverage) {
+        headlineHtml = `Steady breath across the full sprint (${coveragePct}% valid coverage, ${validCovSecStr}/${totalDurStr}s) — <em>0 breath-hold zones</em> recorded.`;
+        headlineText = `Steady breath across the full sprint (${coveragePct}% valid coverage, ${validCovSecStr}/${totalDurStr}s) — 0 breath-hold zones recorded.`;
+      } else if (validBreathCount > 0 && breathCoverageRatio > 0) {
+        headlineHtml = `Sprint complete at <em>${finalWpm} wpm</em> — ${coveragePct}% valid breath coverage (${validCovSecStr}/${totalDurStr}s); 0 holds recorded.`;
+        headlineText = `Sprint complete at ${finalWpm} wpm — ${coveragePct}% valid breath coverage (${validCovSecStr}/${totalDurStr}s); 0 holds recorded.`;
+      } else {
+        headlineHtml = `Sprint complete at <em>${finalWpm} wpm</em> while breath baseline finished calibrating.`;
+        headlineText = `Sprint complete at ${finalWpm} wpm while breath baseline finished calibrating.`;
+      }
+    } else if (leadTimeSec !== null && leadTimeSec > 0) {
+      const noun = typosInPrimaryHold.length > 1 ? 'the typo cluster' : 'the typo';
+      headlineHtml = `You held your breath <em>${leadTimeSec.toFixed(1)} seconds before</em> ${noun}.`;
+      headlineText = `You held your breath ${leadTimeSec.toFixed(1)} seconds before ${noun}.`;
+    } else if (leadTimeSec === 0) {
+      const zNoun = holdZones.length === 1 ? 'zone' : 'zones';
+      headlineHtml = `Breath flattened right as the typo occurred — <em>${holdZones.length} breath-hold ${zNoun}</em>.`;
+      headlineText = `Breath flattened right as the typo occurred — ${holdZones.length} breath-hold ${zNoun}.`;
+    } else {
+      headlineHtml = `You held your breath for <em>${primaryHold.durationSec.toFixed(1)} seconds</em> with zero typos during the hold.`;
+      headlineText = `You held your breath for ${primaryHold.durationSec.toFixed(1)} seconds with zero typos during the hold.`;
+    }
+
+    const durLabel = `${Math.round(actualDurationSec)}s`;
+    const subPartsHtml = [
+      `${durLabel} ${escapeHtml(modeLabel)} Sprint`,
+      `<strong>${finalWpm} wpm</strong>`,
+      `<strong>${finalAcc.toFixed(1)}% acc</strong>`,
+    ];
+    const subPartsText = [`${durLabel} ${modeLabel} Sprint`, `${finalWpm} wpm`, `${finalAcc.toFixed(1)}% acc`];
+
+    if (isFallback) {
+      subPartsHtml.push('Typing-only fallback (server sync failed)');
+      subPartsText.push('Typing-only fallback (server sync failed)');
+    } else if (cameraUsed) {
+      if (peakPulseDeltaBpm !== null && restingBaseBpm !== null) {
+        const pStr = formatSignedBpm(peakPulseDeltaBpm);
+        subPartsHtml.push(`Peak <strong>${pStr} bpm</strong> vs your ${Math.round(restingBaseBpm)} bpm resting base`);
+        subPartsText.push(`Peak ${pStr} bpm vs your ${Math.round(restingBaseBpm)} bpm resting base`);
+      } else if (peakPulseDeltaBpm !== null) {
+        const pStr = formatSignedBpm(peakPulseDeltaBpm);
+        subPartsHtml.push(`Peak <strong>${pStr} bpm</strong>`);
+        subPartsText.push(`Peak ${pStr} bpm`);
+      }
+      const zWord = holdZones.length === 1 ? 'breath-hold zone' : 'breath-hold zones';
+      subPartsHtml.push(`${holdZones.length} ${zWord}`);
+      subPartsText.push(`${holdZones.length} ${zWord}`);
+    } else {
+      subPartsHtml.push('Camera off (keyboard-only)');
+      subPartsText.push('Camera off (keyboard-only)');
+    }
+    const sublineHtml = subPartsHtml.join(' · ');
+    const sublineText = subPartsText.join(' · ');
+
+    // Insight 1: Timing Sequence
+    let timingHtml;
+    let timingText;
+    if (!cameraUsed) {
+      if (typos.length === 0) {
+        timingHtml =
+          'Zero typos recorded across this keyboard-only sprint. Enable local camera capture on your next sprint to align breath cadence against typing speed.';
+        timingText = timingHtml;
+      } else {
+        const tWord = typos.length === 1 ? 'typo' : 'typos';
+        timingHtml = `<strong>${typos.length} ${tWord}</strong> recorded in keyboard-only mode. Enable local camera capture next sprint to check whether breath-holding precedes typos.`;
+        timingText = `${typos.length} ${tWord} recorded in keyboard-only mode. Enable local camera capture next sprint to check whether breath-holding precedes typos.`;
+      }
+    } else if (holdZones.length === 0 && tensionCues.length > 0) {
+      const cue = tensionCues[0];
+      const pulseClause =
+        cue.peakPulseDeltaBpm !== null ? ` with pulse at ${formatSignedBpm(cue.peakPulseDeltaBpm)} bpm` : '';
+      timingHtml = `<strong>${tensionCues.length} short tension ${tensionCues.length === 1 ? 'cue' : 'cues'}</strong> (${cue.durationSec.toFixed(1)}s${pulseClause}) occurred without crossing the full 6.0s breath-hold threshold.`;
+      timingText = `${tensionCues.length} short tension ${tensionCues.length === 1 ? 'cue' : 'cues'} (${cue.durationSec.toFixed(1)}s${pulseClause}) occurred without crossing the full 6.0s breath-hold threshold.`;
+    } else if (holdZones.length === 0) {
+      if (!hasFullBreathCoverage) {
+        if (validBreathCount > 0 && breathCoverageRatio > 0) {
+          timingHtml = `Valid breath trace covered <strong>${coveragePct}% of the sprint</strong> (${validCovSecStr}/${totalDurStr}s) with zero breath-hold zones detected.`;
+          timingText = `Valid breath trace covered ${coveragePct}% of the sprint (${validCovSecStr}/${totalDurStr}s) with zero breath-hold zones detected.`;
+        } else {
+          timingHtml =
+            'Breath trace was still warming up during this sprint. Stay seated through the 30s chest warm-up on the next sprint to track breath-hold timing.';
+          timingText = timingHtml;
+        }
+      } else if (typos.length === 0) {
+        timingHtml =
+          'Zero breath-hold zones and zero typos — breathing trace stayed smooth from start to finish.';
+        timingText = timingHtml;
+      } else {
+        const tWord = typos.length === 1 ? 'typo' : 'typos';
+        timingHtml = `Zero breath-hold zones detected; <strong>${typos.length} isolated ${tWord}</strong> occurred while breathing trace stayed steady.`;
+        timingText = `Zero breath-hold zones detected; ${typos.length} isolated ${tWord} occurred while breathing trace stayed steady.`;
+      }
+    } else if (timingSequence.matchedHolds > 0) {
+      const leadRange =
+        minLeadSec === maxLeadSec
+          ? `${minLeadSec.toFixed(1)}s`
+          : `${minLeadSec.toFixed(1)}–${maxLeadSec.toFixed(1)}s`;
+      const subj = timingSequence.matchedHolds > 1 ? 'Typo clusters' : typosInPrimaryHold.length > 1 ? 'The typo cluster' : 'The typo';
+      const pulseClause = primaryPeakPulse
+        ? ` — pulse peaked at ${formatSignedBpm(primaryPeakPulse.deltaBpm)} bpm at ${primaryPeakPulse.t.toFixed(1)}s`
+        : '';
+      timingHtml = `${subj} began <strong>${leadRange} after</strong> breathing trace flattened${pulseClause}.`;
+      timingText = `${subj} began ${leadRange} after breathing trace flattened${pulseClause}.`;
+    } else {
+      const zWord = holdZones.length === 1 ? 'breath-hold zone' : 'breath-hold zones';
+      const outsideNote =
+        typos.length > 0
+          ? `; ${typos.length} ${typos.length === 1 ? 'typo' : 'typos'} occurred outside hold windows`
+          : '';
+      timingHtml = `<strong>${holdZones.length} ${zWord}</strong> (longest ${primaryHold.durationSec.toFixed(1)}s) occurred with zero typos during the hold${outsideNote}.`;
+      timingText = `${holdZones.length} ${zWord} (longest ${primaryHold.durationSec.toFixed(1)}s) occurred with zero typos during the hold${outsideNote}.`;
+    }
+
+    // Insight 2: Exhale Reset
+    let exhaleHtml;
+    let exhaleText;
+    if (!cameraUsed) {
+      exhaleHtml =
+        'Camera was off for this sprint, so chest breathing and exhale resets were not tracked. Click Enable Camera anytime to calibrate your personal resting baseline.';
+      exhaleText = exhaleHtml;
+    } else if (holdZones.length === 0 && tensionCues.length > 0) {
+      const cue = tensionCues[0];
+      const clearLabel =
+        cue.clearedBy === 'live_exhale'
+          ? 'a smooth live exhale'
+          : cue.clearedBy === 'keyboard_fallback'
+            ? 'keyboard fallback (Shift+Space)'
+            : cue.clearedBy === 'breath_resumed'
+              ? 'resumed breathing'
+              : 'session end';
+      exhaleHtml = `Short tension cue (${cue.durationSec.toFixed(1)}s, below the 6.0s hold threshold) cleared at <strong>${cue.end.toFixed(1)}s</strong> via ${escapeHtml(clearLabel)}.`;
+      exhaleText = `Short tension cue (${cue.durationSec.toFixed(1)}s, below the 6.0s hold threshold) cleared at ${cue.end.toFixed(1)}s via ${clearLabel}.`;
+    } else if (holdZones.length === 0) {
+      if (exhaleResets.length > 0) {
+        const lastReset = exhaleResets[exhaleResets.length - 1];
+        exhaleHtml = `An exhale reset occurred at <strong>${lastReset.t.toFixed(1)}s</strong> before any hold crossed the 6.0s threshold.`;
+        exhaleText = `An exhale reset occurred at ${lastReset.t.toFixed(1)}s before any hold crossed the 6.0s threshold.`;
+      } else if (peakPulseDeltaBpm !== null && restingBaseBpm !== null) {
+        const pStr = formatSignedBpm(peakPulseDeltaBpm);
+        exhaleHtml = `No breath-hold crossed the 6.0s threshold, so no exhale reset was needed. Peak pulse stayed at <strong>${pStr} bpm</strong> vs your ${Math.round(restingBaseBpm)} bpm resting base.`;
+        exhaleText = `No breath-hold crossed the 6.0s threshold, so no exhale reset was needed. Peak pulse stayed at ${pStr} bpm vs your ${Math.round(restingBaseBpm)} bpm resting base.`;
+      } else {
+        exhaleHtml =
+          'No breath-hold crossed the 6.0s threshold during this sprint, so no exhale reset was needed.';
+        exhaleText = exhaleHtml;
+      }
+    } else if (clearedHold && clearedHold.clearedBy === 'live_exhale') {
+      const wpmNote = postExhaleWpm !== null ? `; subsequent typing pace reached ${postExhaleWpm} wpm` : '';
+      if (
+        clearedHold.settleSec !== null &&
+        primaryPeakPulse &&
+        settledDeltaBpm !== null &&
+        primaryPeakPulse.deltaBpm > settledDeltaBpm
+      ) {
+        const fromStr = formatSignedBpm(primaryPeakPulse.deltaBpm);
+        const toStr = formatSignedBpm(settledDeltaBpm);
+        exhaleHtml = `Smooth exhale detected at <strong>${clearedHold.end.toFixed(1)}s</strong>; pulse moved from <strong>${fromStr}</strong> to <strong>${toStr} bpm</strong> over the next ${clearedHold.settleSec.toFixed(1)}s${wpmNote}.`;
+        exhaleText = `Smooth exhale detected at ${clearedHold.end.toFixed(1)}s; pulse moved from ${fromStr} to ${toStr} bpm over the next ${clearedHold.settleSec.toFixed(1)}s${wpmNote}.`;
+      } else {
+        exhaleHtml = `Smooth exhale detected at <strong>${clearedHold.end.toFixed(1)}s</strong>, clearing the ${clearedHold.durationSec.toFixed(1)}s breath-hold automatically${wpmNote}.`;
+        exhaleText = `Smooth exhale detected at ${clearedHold.end.toFixed(1)}s, clearing the ${clearedHold.durationSec.toFixed(1)}s breath-hold automatically${wpmNote}.`;
+      }
+    } else if (clearedHold && clearedHold.clearedBy === 'keyboard_fallback') {
+      const settleNote =
+        clearedHold.settleSec !== null ? ` (pulse settled in ${clearedHold.settleSec.toFixed(1)}s)` : '';
+      exhaleHtml = `Keyboard fallback (<code>Shift+Space</code>) cleared the ${clearedHold.durationSec.toFixed(1)}s breath-hold at <strong>${clearedHold.end.toFixed(1)}s</strong>${settleNote}.`;
+      exhaleText = `Keyboard fallback (Shift+Space) cleared the ${clearedHold.durationSec.toFixed(1)}s breath-hold at ${clearedHold.end.toFixed(1)}s${settleNote}.`;
+    } else if (clearedHold && clearedHold.clearedBy === 'breath_resumed') {
+      exhaleHtml = `Breathing oscillation resumed at <strong>${clearedHold.end.toFixed(1)}s</strong> after a ${clearedHold.durationSec.toFixed(1)}s flat trace (without a distinct steep exhale).`;
+      exhaleText = `Breathing oscillation resumed at ${clearedHold.end.toFixed(1)}s after a ${clearedHold.durationSec.toFixed(1)}s flat trace (without a distinct steep exhale).`;
+    } else if (clearedHold && clearedHold.clearedBy === 'camera_stopped') {
+      exhaleHtml = `Camera was stopped at <strong>${clearedHold.end.toFixed(1)}s</strong> during a ${clearedHold.durationSec.toFixed(1)}s breath-hold.`;
+      exhaleText = `Camera was stopped at ${clearedHold.end.toFixed(1)}s during a ${clearedHold.durationSec.toFixed(1)}s breath-hold.`;
+    } else if (
+      clearedHold &&
+      (clearedHold.clearedBy === 'signal_lost' ||
+        clearedHold.clearedBy === 'signal_gap' ||
+        clearedHold.clearedBy === 'framing_lost')
+    ) {
+      exhaleHtml = `Hold ended at <strong>${clearedHold.end.toFixed(1)}s</strong> when chest signal tracking paused (${clearedHold.durationSec.toFixed(1)}s recorded).`;
+      exhaleText = `Hold ended at ${clearedHold.end.toFixed(1)}s when chest signal tracking paused (${clearedHold.durationSec.toFixed(1)}s recorded).`;
+    } else {
+      exhaleHtml = `Breath stayed flat through sprint end (${primaryHold.durationSec.toFixed(1)}s). Take one unhurried exhale before starting the next sprint.`;
+      exhaleText = exhaleHtml;
+    }
+
+    // Insight 3: Visual Comfort
+    let blinkHtml;
+    let blinkText;
+    if (!cameraUsed) {
+      blinkHtml =
+        'Blink cadence is tracked only when local camera capture is active. Take a brief look-away pause if your eyes feel dry before the next sprint.';
+      blinkText = blinkHtml;
+    } else if (blinkRatePerMin === null) {
+      if (blinks.length === 0) {
+        blinkHtml =
+          'No blink events were captured during this sprint. Keep soft front lighting on your face for steady blink tracking.';
+        blinkText = blinkHtml;
+      } else {
+        const bWord = blinks.length === 1 ? 'blink' : 'blinks';
+        blinkHtml = `<strong>${blinks.length} ${bWord}</strong> recorded, but continuous blink observation was too brief (&lt; 8s) to compute a reliable sprint blink rate.`;
+        blinkText = `${blinks.length} ${bWord} recorded, but continuous blink observation was too brief (< 8s) to compute a reliable sprint blink rate.`;
+      }
+    } else {
+      const ratePartHtml = `Average <strong>${blinkRatePerMin.toFixed(1)} blinks/min</strong>`;
+      const ratePartText = `Average ${blinkRatePerMin.toFixed(1)} blinks/min`;
+      if (blinkGaps.length === 0) {
+        blinkHtml = `${ratePartHtml} with zero blink gaps over 8s — comfortable visual cadence across the sprint.`;
+        blinkText = `${ratePartText} with zero blink gaps over 8s — comfortable visual cadence across the sprint.`;
+      } else {
+        const longestGap = blinkGaps.reduce((best, cur) =>
+          cur.durationSec > best.durationSec ? cur : best
+        );
+        const gapCountLabel = blinkGaps.length === 1 ? 'one' : String(blinkGaps.length);
+        const gapWord = blinkGaps.length === 1 ? 'stare gap' : 'stare gaps';
+        blinkHtml = `${ratePartHtml} with ${gapCountLabel} ${gapWord} (longest <strong>${longestGap.durationSec.toFixed(1)}s</strong>). Consider a brief look-away pause before the next sprint.`;
+        blinkText = `${ratePartText} with ${gapCountLabel} ${gapWord} (longest ${longestGap.durationSec.toFixed(1)}s). Consider a brief look-away pause before the next sprint.`;
+      }
+    }
+
+    let callout = null;
+    if (cameraUsed && primaryHold) {
+      const rows = [
+        {
+          t: `${primaryHold.start.toFixed(1)}s`,
+          text: `breathing trace flattens (${primaryHold.durationSec.toFixed(1)}s)`,
+          color: '#af751b',
+        },
+      ];
+      if (typosInPrimaryHold.length > 0) {
+        const firstT = typosInPrimaryHold[0].t;
+        const preWpm = sampleSeriesAt(wpmSamples, Math.max(0, primaryHold.start - 1.0), 'wpm');
+        const holdWpmValues = wpmSamples
+          .filter((s) => s.t >= primaryHold.start && s.t <= primaryHold.end)
+          .map((s) => s.wpm);
+        const minHoldWpm = holdWpmValues.length ? Math.min(...holdWpmValues) : typosInPrimaryHold[0].wpm;
+        const wpmDrop =
+          preWpm !== null && minHoldWpm !== null && Math.round(preWpm) > Math.round(minHoldWpm) + 3
+            ? ` · WPM ${Math.round(preWpm)} → ${Math.round(minHoldWpm)}`
+            : '';
+        rows.push({
+          t: `${firstT.toFixed(1)}s`,
+          text: `${typosInPrimaryHold.length} ${typosInPrimaryHold.length === 1 ? 'typo' : 'typos'}${wpmDrop}`,
+          color: '#e33a22',
+        });
+      } else {
+        rows.push({
+          t: `${primaryHold.end.toFixed(1)}s`,
+          text: '0 typos during hold',
+          color: '#838280',
+        });
+      }
+      if (primaryPeakPulse) {
+        rows.push({
+          t: `${primaryPeakPulse.t.toFixed(1)}s`,
+          text: `Pulse peak ${formatSignedBpm(primaryPeakPulse.deltaBpm)} bpm`,
+          color: '#1c1b1a',
+        });
+      }
+      if (primaryHold.clearedBy === 'live_exhale') {
+        rows.push({
+          t: `${primaryHold.end.toFixed(1)}s`,
+          text:
+            primaryHold.settleSec !== null
+              ? `Exhale → settles ${primaryHold.settleSec.toFixed(1)}s`
+              : 'Exhale cleared hold',
+          color: '#224228',
+        });
+      } else if (primaryHold.clearedBy === 'keyboard_fallback') {
+        rows.push({
+          t: `${primaryHold.end.toFixed(1)}s`,
+          text: 'Shift+Space cleared hold',
+          color: '#224228',
+        });
+      } else if (primaryHold.clearedBy === 'breath_resumed') {
+        rows.push({
+          t: `${primaryHold.end.toFixed(1)}s`,
+          text: 'Breathing resumed',
+          color: '#838280',
+        });
+      } else if (primaryHold.clearedBy === 'camera_stopped') {
+        rows.push({
+          t: `${primaryHold.end.toFixed(1)}s`,
+          text: 'Stopped during hold',
+          color: '#838280',
+        });
+      } else {
+        rows.push({
+          t: `${primaryHold.end.toFixed(1)}s`,
+          text: 'Hold active at sprint end',
+          color: '#af751b',
+        });
+      }
+      callout = {
+        anchorTimeSec: primaryHold.start,
+        rows,
+      };
+    }
+
+    const initialScrubTimeSec = primaryFirstTypo
+      ? primaryFirstTypo.t
+      : primaryHold
+        ? primaryHold.start
+        : typos.length > 0
+          ? typos[0].t
+          : +(durationSec * 0.5).toFixed(1);
+
+    const evalWpm = (t) => sampleSeriesAt(wpmSamples, t, 'wpm', 15.0);
+    const evalPulseDelta = (t) => sampleSeriesAt(pulseDeltaSamples, t, 'deltaBpm', 6.0);
+    const evalBreath = (t) => sampleSeriesAt(breathTrace, t, 'norm', 1.5);
+    const findHoldZone = (t) => holdZones.find((z) => t >= z.start && t <= z.end) || null;
+    const isInHoldZone = (t) => Boolean(findHoldZone(t));
+
+    const breathRateBpm =
+      cameraUsed && typeof exp.breathRateBpm === 'number' && Number.isFinite(exp.breathRateBpm)
+        ? +exp.breathRateBpm.toFixed(1)
+        : cameraUsed && typeof typ.breathRateBpm === 'number' && Number.isFinite(typ.breathRateBpm)
+          ? +typ.breathRateBpm.toFixed(1)
+          : null;
+
+    return {
+      isPreview: false,
+      isFallback,
+      mode,
+      modeLabel,
+      langLabel: typ.langLabel || modeLabel,
+      passageText: typeof typ.passageText === 'string' ? typ.passageText : '',
+      keyTimeline: Array.isArray(typ.keyTimeline) ? typ.keyTimeline : [],
+      cameraUsed,
+      fps: typeof exp.sdkTelemetry?.sustainedFps === 'number'
+        ? Math.round(exp.sdkTelemetry.sustainedFps)
+        : typeof typ.fps === 'number'
+          ? Math.round(typ.fps)
+          : null,
+      durationSec,
+      actualDurationSec,
+      breathCoverageRatio: +breathCoverageRatio.toFixed(3),
+      breathRateBpm,
+      restingBaseBpm,
+      peakPulseDeltaBpm,
+      finalWpm,
+      finalAcc,
+      blinkRatePerMin,
+      wpmSamples,
+      pulseDeltaSamples,
+      breathTrace,
+      holdZones,
+      tensionCues,
+      exhaleResets,
+      typos,
+      blinks,
+      blinkGaps,
+      timingSequence,
+      headlineHtml,
+      headlineText,
+      sublineHtml,
+      sublineText,
+      callout,
+      insights: {
+        timingHtml,
+        timingText,
+        exhaleHtml,
+        exhaleText,
+        blinkHtml,
+        blinkText,
+      },
+      initialScrubTimeSec: Math.max(0, Math.min(durationSec, initialScrubTimeSec)),
+      evalWpm,
+      evalPulseDelta,
+      evalBreath,
+      findHoldZone,
+      isInHoldZone,
+    };
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      buildReplayModel,
+      sampleSeriesAt,
+      extractRoughPhrase,
+      computeAttemptDelta,
+    };
+  }
+
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return;
+  }
+
+  /* ========================================================================
+     Curated Passage Accessor (with VM-harness fallback when passages.js omitted)
+     ======================================================================== */
+  const FALLBACK_PASSAGES = {
+    prose: [
+      {
+        id: 'prose-fallback-01',
+        title: 'Quiet Rhythm',
+        lang: 'Prose',
+        text:
+          'steady typing depends less on raw speed than on noticing the quiet pause around a missed key, easing your shoulders, and letting the next line fall back into rhythm',
+      },
+    ],
+    code: [
+      {
+        id: 'code-fallback-01',
+        title: 'Frame Coalescer',
+        lang: 'TypeScript',
+        text:
+          'const settle = (trace: number[]) => trace.slice(-12).reduce((a, b) => a + b, 0) / 12; if (pulseDelta <= 6 && breathSteady) streak += 0.2;',
+      },
+    ],
+  };
+
+  function getLibrary() {
+    if (window.KEYCADENCE_PASSAGES && Array.isArray(window.KEYCADENCE_PASSAGES.prose)) {
+      return window.KEYCADENCE_PASSAGES;
+    }
+    return FALLBACK_PASSAGES;
+  }
+
+  /* ========================================================================
+     Offline Preview Fixtures (Strictly gated behind explicit ?preview=...)
+     ======================================================================== */
+  const PREVIEW_FIXTURES = {
+    calibrating: {
+      state: 'calibrating',
+      cameraOn: true,
+      proseCursor: 46,
+      codeCursor: 32,
+      wrongIndices: [],
+      elapsedSec: 7.6,
+      wpm: 72,
+      acc: 98.6,
+      fps: 29,
+      pulseWarmupElapsedSec: 8,
+      breathWarmupElapsedSec: 17,
+      framing: {
+        status: 'aligned',
+        ringTone: 'jade',
+        label: 'Aligned · Ready · 29 fps',
+        shortLabel: '29 fps · Aligned',
+      },
+    },
+    tension: {
+      state: 'tension',
+      cameraOn: true,
+      mode: 'code',
+      proseCursor: 118,
+      codeCursor: 98,
+      proseWrongIndices: [92, 95, 108],
+      codeWrongIndices: [92],
+      elapsedSec: 17.3,
+      wpm: 68,
+      acc: 97.4,
+      fps: 29,
+      streakWords: 0,
+      multiplier: 1.0,
+      baselineBpm: 64,
+      pulseDelta: 2.4,
+      breathRate: 14.2,
+      breathHoldSec: 6.2,
+      blinkRate: 11,
+      framing: {
+        status: 'aligned',
+        ringTone: 'jade',
+        label: 'Aligned · Ready · 29 fps',
+        shortLabel: '29 fps · Aligned',
+      },
+    },
+  };
+
+  const REPLAY_FIXTURE = {
+    durationSec: 45,
+    restingBaseBpm: 64,
+    passageText:
+      'function coalesceFrames<T>(batch: ReadonlyArray<Frame<T>>): Window {\n  const stable = batch.filter((f) => f.ok && f.deltaMs <= 42);\n  return reduceCadence(stable, { holdThresholdMs: 6000 });\n}',
+    holdZones: [
+      { start: 20.6, end: 26.8, label: 'Hold · 6.2s' },
+    ],
+    blinkGaps: [],
+    typos: [
+      { t: 24.8, wpm: 64, cursor: 98, note: "typo '(' · 24.8s" },
+    ],
+    blinks: [2.0, 5.1, 8.6, 12.4, 15.8, 19.6, 29.4, 32.3, 35.4, 39.2, 42.6],
+  };
+
+  function evalReplayWpm(t) {
+    let v = 74 + 2.8 * Math.sin(t * 0.22);
+    v -= 14 * Math.exp(-Math.pow((t - 24.8) / 2.9, 2));
+    v += 4 * Math.exp(-Math.pow((t - 35.0) / 5.5, 2));
+    return Math.max(54, Math.min(86, v));
+  }
+
+  function evalReplayPulseDelta(t) {
+    let d = 0.9 + 0.25 * Math.sin(t * 0.2);
+    d += 2.9 * Math.exp(-Math.pow((t - 26.2) / 5.2, 2));
+    return Math.max(0.2, Math.min(4.8, d));
+  }
+
+  function evalReplayBreath(t) {
+    const wave = Math.sin((t * Math.PI * 2) / 8.2);
+    let holdMask = 0;
+    if (t > 19.8 && t < 27.6) {
+      const rampIn = Math.min(1, Math.max(0, (t - 19.8) / 1.0));
+      const rampOut = Math.min(1, Math.max(0, (27.6 - t) / 1.0));
+      holdMask = Math.min(rampIn, rampOut);
+    }
+    const exhaleDip = -0.32 * Math.exp(-Math.pow((t - 29.4) / 1.1, 2));
+    return wave * (1 - holdMask) + 0.34 * holdMask + exhaleDip;
+  }
+
+  function buildPreviewReplayModel() {
+    const wpmSamples = [];
+    for (let i = 0; i <= 180; i++) {
+      const t = (i / 180) * REPLAY_FIXTURE.durationSec;
+      wpmSamples.push({ t, wpm: evalReplayWpm(t) });
+    }
+    const pulseDeltaSamples = [];
+    for (let i = 0; i <= 180; i++) {
+      const t = (i / 180) * REPLAY_FIXTURE.durationSec;
+      pulseDeltaSamples.push({ t, deltaBpm: evalReplayPulseDelta(t) });
+    }
+    const breathTrace = [];
+    for (let i = 0; i <= 220; i++) {
+      const t = (i / 220) * REPLAY_FIXTURE.durationSec;
+      const v = evalReplayBreath(t);
+      breathTrace.push({ t, value: v, norm: v });
+    }
+    const keyTimeline = [];
+    const txtLen = REPLAY_FIXTURE.passageText.length;
+    for (let i = 0; i < txtLen; i++) {
+      keyTimeline.push({ t: +((i / Math.max(1, txtLen - 1)) * REPLAY_FIXTURE.durationSec).toFixed(2), cursor: i });
+    }
+
+    return {
+      isPreview: true,
+      mode: 'code',
+      modeLabel: 'Code',
+      langLabel: 'TypeScript',
+      passageText: REPLAY_FIXTURE.passageText,
+      keyTimeline,
+      cameraUsed: true,
+      fps: 29,
+      durationSec: REPLAY_FIXTURE.durationSec,
+      actualDurationSec: REPLAY_FIXTURE.durationSec,
+      breathCoverageRatio: 1,
+      breathRateBpm: null,
+      restingBaseBpm: REPLAY_FIXTURE.restingBaseBpm,
+      peakPulseDeltaBpm: 3.8,
+      finalWpm: 72,
+      finalAcc: 97.4,
+      blinkRatePerMin: 14.7,
+      wpmSamples,
+      pulseDeltaSamples,
+      breathTrace,
+      holdZones: REPLAY_FIXTURE.holdZones.map((z) => ({
+        ...z,
+        durationSec: +(z.end - z.start).toFixed(1),
+        clearedBy: 'live_exhale',
+        settleSec: 2.6,
+      })),
+      exhaleResets: [{ t: 29.4, reason: 'live_exhale' }],
+      typos: REPLAY_FIXTURE.typos,
+      blinks: REPLAY_FIXTURE.blinks,
+      blinkGaps: REPLAY_FIXTURE.blinkGaps,
+      timingSequence: {
+        leadTimeSec: 4.2,
+        primaryPulsePeakSec: 26.2,
+        primaryExhaleSec: 29.4,
+      },
+      headlineHtml: 'Breath held <em>4.2s before</em> the bracket typo — cleared cleanly on exhale.',
+      headlineText: 'Breath held 4.2s before the bracket typo — cleared cleanly on exhale.',
+      sublineHtml:
+        '45s TypeScript Sample Preview · <strong>72 wpm</strong> · <strong>97.4% acc</strong> · Peak <strong>+3.8 bpm</strong> vs 64 bpm base · 1 hold (6.2s) · Exhale reset 29.4s',
+      sublineText:
+        '45s TypeScript Sample Preview · 72 wpm · 97.4% acc · Peak +3.8 bpm vs 64 bpm base · 1 hold (6.2s) · Exhale reset 29.4s',
+      callout: null,
+      insights: {
+        timingHtml:
+          'The bracket typo began <strong>4.2s after</strong> chest motion flattened — pulse peaked at +3.8 bpm at 26.2s.',
+        timingText:
+          'The bracket typo began 4.2s after chest motion flattened — pulse peaked at +3.8 bpm at 26.2s.',
+        exhaleHtml:
+          'Smooth exhale detected at <strong>29.4s</strong>; pulse settled toward resting base over the next 2.6s.',
+        exhaleText:
+          'Smooth exhale detected at 29.4s; pulse settled toward resting base over the next 2.6s.',
+        blinkHtml:
+          'Average <strong>14.7 blinks/min</strong> (11 blinks recorded) with zero stare gaps over 8s.',
+        blinkText:
+          'Average 14.7 blinks/min (11 blinks recorded) with zero stare gaps over 8s.',
+      },
+      initialScrubTimeSec: 24.8,
+      evalWpm: evalReplayWpm,
+      evalPulseDelta: evalReplayPulseDelta,
+      evalBreath: evalReplayBreath,
+      findHoldZone: (t) => REPLAY_FIXTURE.holdZones.find((z) => t >= z.start && t <= z.end) || null,
+      isInHoldZone: (t) => REPLAY_FIXTURE.holdZones.some((z) => t >= z.start && t <= z.end),
+    };
+  }
+
+  /* ========================================================================
+     Tactile Web Audio Synthesizer (Zero External Audio Files · Gesture-Safe)
+     ======================================================================== */
+  class TactileAudioEngine {
+    constructor() {
+      this.ctx = null;
+      this.enabled = true;
+      this.scale = [293.66, 329.63, 369.99, 440.0, 493.88, 587.33];
+    }
+
+    ensureContext() {
+      if (!this.enabled) return null;
+      if (!this.ctx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          try {
+            this.ctx = new AudioCtx();
+          } catch (_) {
+            return null;
+          }
+        }
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+      return this.ctx;
+    }
+
+    playKeyHit(streakIndex = 0) {
+      const ctx = this.ensureContext();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(184 + (streakIndex % 4) * 8, now);
+      osc.frequency.exponentialRampToValueAtTime(68, now + 0.028);
+      gain.gain.setValueAtTime(0.048, now);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.034);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.036);
+
+      if (streakIndex > 0 && streakIndex % 6 === 0) {
+        const freq = this.scale[Math.floor(streakIndex / 6) % this.scale.length];
+        const tone = ctx.createOscillator();
+        const tGain = ctx.createGain();
+        tone.type = 'sine';
+        tone.frequency.setValueAtTime(freq, now);
+        tGain.gain.setValueAtTime(0.018, now);
+        tGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+        tone.connect(tGain).connect(ctx.destination);
+        tone.start(now);
+        tone.stop(now + 0.23);
+      }
+    }
+
+    playTypo() {
+      const ctx = this.ensureContext();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(138, now);
+      osc.frequency.exponentialRampToValueAtTime(84, now + 0.085);
+      gain.gain.setValueAtTime(0.055, now);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.1);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.11);
+    }
+
+    playBreathLockPing() {
+      const ctx = this.ensureContext();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(329.63, now);
+      osc.frequency.exponentialRampToValueAtTime(293.66, now + 0.35);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.028, now + 0.06);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.44);
+    }
+
+    playBaselineLocked() {
+      const ctx = this.ensureContext();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      [392.0, 523.25].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + i * 0.09);
+        gain.gain.setValueAtTime(0.0001, now + i * 0.09);
+        gain.gain.linearRampToValueAtTime(0.028, now + i * 0.09 + 0.04);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.09 + 0.45);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(now + i * 0.09);
+        osc.stop(now + i * 0.09 + 0.48);
+      });
+    }
+
+    playExhaleResolve() {
+      const ctx = this.ensureContext();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      [293.66, 440.0, 554.37, 659.25].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + i * 0.055);
+        gain.gain.setValueAtTime(0.0001, now + i * 0.055);
+        gain.gain.linearRampToValueAtTime(0.026, now + i * 0.055 + 0.07);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.055 + 0.8);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(now + i * 0.055);
+        osc.stop(now + i * 0.055 + 0.84);
+      });
+    }
+  }
+
+  /* ========================================================================
+     Theme Palette Helper (Canvas + SVG Dual-Theme Tokens)
+     ======================================================================== */
+  function getThemePalette(theme) {
+    if (theme === 'obsidian') {
+      return {
+        isDark: true,
+        canvas: '#15171b',
+        ink: '#f7f8f8',
+        stone: '#d2d7e0',
+        ash: '#9ca3af',
+        hairline: 'rgba(255, 255, 255, 0.10)',
+        calm: '#2fb852',
+        calmSoft: 'rgba(47, 184, 82, 0.14)',
+        hold: '#e5a13e',
+        holdBand: 'rgba(229, 161, 62, 0.14)',
+        holdCap: 'rgba(229, 161, 62, 0.68)',
+        holdText: '#f4c171',
+        pulseVeil: 'rgba(229, 161, 62, 0.48)',
+        error: '#f87171',
+        primary: '#2560cf',
+        tick: 'rgba(156, 163, 175, 0.48)',
+        tickHold: 'rgba(229, 161, 62, 0.54)',
+        blink: '#9ca3af',
+        placeholderBg: '#1b1e24',
+        placeholderSilhouette: 'rgba(247, 248, 248, 0.16)',
+      };
+    }
+    return {
+      isDark: false,
+      canvas: '#fffdf8',
+      ink: '#1c1b1a',
+      stone: '#4a4741',
+      ash: '#57534d',
+      hairline: 'rgba(28, 27, 26, 0.10)',
+      calm: '#4d6850',
+      calmSoft: 'rgba(77, 104, 80, 0.13)',
+      hold: '#a66914',
+      holdBand: 'rgba(188, 146, 76, 0.16)',
+      holdCap: 'rgba(166, 105, 20, 0.62)',
+      holdText: '#684d07',
+      pulseVeil: 'rgba(107, 68, 61, 0.38)',
+      error: '#c72916',
+      primary: '#215ec4',
+      tick: 'rgba(87, 83, 77, 0.36)',
+      tickHold: 'rgba(166, 105, 20, 0.46)',
+      blink: '#57534d',
+      placeholderBg: '#ece5d9',
+      placeholderSilhouette: 'rgba(28, 27, 26, 0.14)',
+    };
+  }
+
+  /* ========================================================================
+     Studio Application State & DOM Handles
+     ======================================================================== */
+  const params = new URLSearchParams(window.location.search);
+  const VALID_PREVIEW_MODES = new Set(['consent', 'calibrating', 'tension', 'replay']);
+  const hasPreviewParam = params.has('preview');
+  const rawPreviewValue = hasPreviewParam ? (params.get('preview') || '').trim().toLowerCase() : null;
+  const previewMode = hasPreviewParam
+    ? VALID_PREVIEW_MODES.has(rawPreviewValue)
+      ? rawPreviewValue
+      : 'invalid'
+    : null;
+  const isStaticCapture = params.get('static') === '1' || Boolean(previewMode);
+
+  function readInitialTheme() {
+    if (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.theme === 'obsidian') {
+      return 'obsidian';
+    }
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage.getItem('keycadence-theme') === 'obsidian') {
+        return 'obsidian';
+      }
+    } catch (_) {}
+    return 'paper';
+  }
+
+  const app = {
+    theme: readInitialTheme(),
+    state: 'calm', // 'calibrating' | 'calm' | 'tension' | 'replay'
+    prevState: 'calm',
+    passageMode: 'prose', // 'prose' | 'code' | 'custom'
+    sprintMode: 'passage', // 'passage' | '45s' | '60s' | 'zen'
+    proseIndex: 0,
+    codeIndex: 0,
+    customText: '',
+    customFormat: 'prose',
+    activePassageText: '',
+    activePassageTitle: 'Quiet Rhythm',
+    activePassageLang: 'Prose',
+    autoIndentSet: new Set(),
+
+    // Drill Rough Phrase closed loop
+    drillActive: false,
+    drillText: '',
+    drillIsCode: false,
+    drillBaselineAttempt: null,
+    lastAttemptDelta: null,
+
+    // In-memory 5-sprint RAM history rail (never persisted to disk)
+    ramHistory: [],
+    activeHistoryIdx: -1,
+    sprintCounter: 0,
+
+    // Camera lifecycle
+    cameraState: 'off', // 'off' | 'starting' | 'active' | 'stopping' | 'error'
+    cameraOn: false,
+    cameraBusy: false,
+    pendingStartInFlight: false,
+    pendingStartCount: 0,
+    cameraError: null,
+    startAttemptId: 0,
+    ownerToken: null,
+    ownerConflict: false,
+    heartbeatTimer: null,
+    sseConnected: false,
+    sseReadyPromise: null,
+    lastPulseUpdatePerfMs: null,
+    lastBreathTraceUpdatePerfMs: null,
+    lastBreathRateUpdatePerfMs: null,
+    lastBlinkUpdatePerfMs: null,
+    pipVisible: true,
+    hasLiveVideoFrame: false,
+    calibrationSkipped: false,
+    baselineLockChimePlayed: false,
+    cameraBudgetMs: null,
+    cameraBudgetRemainingMs: null,
+    fps: null,
+
+    // Typing sprint state
+    cursor: 0,
+    wrongSet: new Set(),
+    liveTypedCount: 0,
+    liveErrors: 0,
+    sprintStartMs: null,
+    previewElapsedSec: null,
+    wpm: 0,
+    acc: 100.0,
+    streakWords: 0,
+    multiplier: 1.0,
+
+    // Honest vitals: null until SDK emits stable: true
+    baselineBpm: null,
+    pulseDelta: null,
+    breathRate: null,
+    breathHoldSec: 0,
+    blinkRate: null,
+    calibration: {
+      isCalibrating: false,
+      pulseStable: false,
+      breathStable: false,
+      breathRateStable: false,
+      blinkStable: false,
+      pulseWarmupTargetSec: 12,
+      breathWarmupTargetSec: 30,
+      pulseWarmupElapsedSec: 0,
+      breathWarmupElapsedSec: 0,
+    },
+    framing: {
+      status: 'off',
+      ringTone: 'muted',
+      label: 'Keyboard-only mode · Camera off',
+      shortLabel: 'Camera off',
+    },
+    liveUpperTrace: [],
+    calibratingPreviewTrace: [],
+    livePulseHistory: [],
+    liveBlinks: [],
+    liveKeystrokes: [],
+    activeHoldStartSec: null,
+    sessionClockOriginMs: null,
+    sprintWpmSamples: [],
+    sprintTypos: [],
+    sprintKeyTimeline: [],
+    sprintCompleting: false,
+    sprintFirstKeySent: false,
+
+    // Interactive Replay Cinema state
+    replayModel: null,
+    replayRenderedModel: null,
+    scrubTimeSec: 0,
+    replayPlaying: false,
+    replaySpeed: 1,
+    activeRoughPhrase: null,
+
+    caretPos: { x: 0, y: 0 },
+    animPhase: 0,
+    audio: new TactileAudioEngine(),
+    keyEvents: [],
+    eventSource: null,
+  };
+
+  function prefersReducedMotion() {
+    return Boolean(
+      typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
+  }
+
+  const dom = {
+    body: document.body,
+    brandReplayTag: document.getElementById('brandReplayTag'),
+    typingStage: document.getElementById('typingStage'),
+    replayStage: document.getElementById('replayStage'),
+    typingRunway: document.getElementById('typingRunway'),
+    runwayText: document.getElementById('runwayText'),
+    smoothCaret: document.getElementById('smoothCaret'),
+    caretHalo: document.getElementById('caretHalo'),
+    progressFill: document.getElementById('progressFill'),
+
+    wpmCluster: document.getElementById('wpmCluster'),
+    zenModeTag: document.getElementById('zenModeTag'),
+    liveWpm: document.getElementById('liveWpm'),
+    liveAcc: document.getElementById('liveAcc'),
+    flowBadge: document.getElementById('flowBadge'),
+    flowBadgeText: document.getElementById('flowBadgeText'),
+    pulseDeltaVal: document.getElementById('pulseDeltaVal'),
+    breathStateVal: document.getElementById('breathStateVal'),
+    breathStateUnit: document.getElementById('breathStateUnit'),
+    blinkRateVal: document.getElementById('blinkRateVal'),
+    signalBreath: document.getElementById('signalBreath'),
+    signalBlink: document.getElementById('signalBlink'),
+
+    sightlineDot: document.getElementById('sightlineDot'),
+    sightlineText: document.getElementById('sightlineText'),
+    passageCaption: document.getElementById('passageCaption'),
+    sprintClockMeta: document.getElementById('sprintClockMeta'),
+    camStatusText: document.getElementById('camStatusText'),
+    camToggleBtn: document.getElementById('camToggleBtn'),
+    camToggleLabel: document.getElementById('camToggleLabel'),
+    topNewSprintBtn: document.getElementById('topNewSprintBtn'),
+
+    themePaperBtn: document.getElementById('themePaperBtn'),
+    themeObsidianBtn: document.getElementById('themeObsidianBtn'),
+
+    preflightStrip: document.getElementById('preflightStrip'),
+    preflightLens: document.getElementById('preflightLens'),
+    preflightMirrorImg: document.getElementById('preflightMirrorImg'),
+    preflightPlaceholder: document.getElementById('preflightPlaceholder'),
+    preflightFpsTag: document.getElementById('preflightFpsTag'),
+    preflightTitle: document.getElementById('preflightTitle'),
+    preflightFramingHint: document.getElementById('preflightFramingHint'),
+    pulseWarmupBar: document.getElementById('pulseWarmupBar'),
+    breathWarmupBar: document.getElementById('breathWarmupBar'),
+    pulseLockNote: document.getElementById('pulseLockNote'),
+    breathLockNote: document.getElementById('breathLockNote'),
+    skipCalibrationBtn: document.getElementById('skipCalibrationBtn'),
+    sessionBudgetNote: document.getElementById('sessionBudgetNote'),
+
+    drillBanner: document.getElementById('drillBanner'),
+    drillBannerLabel: document.getElementById('drillBannerLabel'),
+    exitDrillBtn: document.getElementById('exitDrillBtn'),
+
+    mirrorPip: document.getElementById('mirrorPip'),
+    mirrorPipFrame: document.getElementById('mirrorPipFrame'),
+    mirrorPipImg: document.getElementById('mirrorPipImg'),
+    mirrorPipPlaceholder: document.getElementById('mirrorPipPlaceholder'),
+    pipStatusDot: document.getElementById('pipStatusDot'),
+    pipStatusText: document.getElementById('pipStatusText'),
+    pipCloseBtn: document.getElementById('pipCloseBtn'),
+    pipToggleBtn: document.getElementById('pipToggleBtn'),
+    pipToggleLabel: document.getElementById('pipToggleLabel'),
+
+    subcueText: document.getElementById('subcueText'),
+    warmupPills: document.getElementById('warmupPills'),
+    pulseWarmupPill: document.getElementById('pulseWarmupPill'),
+    breathWarmupPill: document.getElementById('breathWarmupPill'),
+    keyboardExhaleBtn: document.getElementById('keyboardExhaleBtn'),
+    nextPassageBtn: document.getElementById('nextPassageBtn'),
+    restartSprintBtn: document.getElementById('restartSprintBtn'),
+    horizonDetail: document.getElementById('horizonDetail'),
+    horizonHoldLegendText: document.getElementById('horizonHoldLegendText'),
+
+    breathCanvas: document.getElementById('breathHorizonCanvas'),
+    replayCanvas: document.getElementById('replayCanvas'),
+    replayCanvasWrap: document.getElementById('replayCanvasWrap'),
+    replaySvg: document.getElementById('replaySvg'),
+    replayScrubberLine: document.getElementById('replayScrubberLine'),
+    replayScrubberDot: document.getElementById('replayScrubberDot'),
+    replayScrubReadout: document.getElementById('replayScrubReadout'),
+    replayEyebrow: document.getElementById('replayEyebrow'),
+    replayHeroWpm: document.getElementById('replayHeroWpm'),
+    replayHeroStats: document.getElementById('replayHeroStats'),
+    replayHeadline: document.getElementById('replayHeadline'),
+    replaySubline: document.getElementById('replaySubline'),
+    replayPlayBtn: document.getElementById('replayPlayBtn'),
+    replayPlayIcon: document.getElementById('replayPlayIcon'),
+    replayPlayLabel: document.getElementById('replayPlayLabel'),
+    replaySpeed1x: document.getElementById('replaySpeed1x'),
+    replaySpeed2x: document.getElementById('replaySpeed2x'),
+    replayClock: document.getElementById('replayClock'),
+    replayPhrasePreview: document.getElementById('replayPhrasePreview'),
+
+    drillKicker: document.getElementById('drillKicker'),
+    drillPhraseQuote: document.getElementById('drillPhraseQuote'),
+    drillPhraseBtn: document.getElementById('drillPhraseBtn'),
+    attemptDeltaPanel: document.getElementById('attemptDeltaPanel'),
+    attemptDeltaGrid: document.getElementById('attemptDeltaGrid'),
+    ramHistoryRail: document.getElementById('ramHistoryRail'),
+    ramHistoryCount: document.getElementById('ramHistoryCount'),
+    ramHistoryChips: document.getElementById('ramHistoryChips'),
+
+    insightTiming: document.getElementById('insightTiming'),
+    insightExhale: document.getElementById('insightExhale'),
+    insightBlink: document.getElementById('insightBlink'),
+
+    audioToggleBtn: document.getElementById('audioToggleBtn'),
+    audioLabel: document.getElementById('audioLabel'),
+    audioIconOn: document.getElementById('audioIconOn'),
+    audioIconOff: document.getElementById('audioIconOff'),
+    modeButtons: document.querySelectorAll('[data-passage-mode]'),
+    sprintModeButtons: document.querySelectorAll('button[data-sprint-mode]'),
+
+    consentDialog: document.getElementById('consentDialog'),
+    consentCheck: document.getElementById('consentCheck'),
+    openConsentBtn: document.getElementById('openConsentBtn'),
+    closeConsentBtn: document.getElementById('closeConsentBtn'),
+    confirmCameraBtn: document.getElementById('confirmCameraBtn'),
+    confirmCameraLabel: document.getElementById('confirmCameraLabel'),
+    modalStopCameraBtn: document.getElementById('modalStopCameraBtn'),
+    keyboardOnlyBtn: document.getElementById('keyboardOnlyBtn'),
+    previewBadge: document.getElementById('previewBadge'),
+    consentPreviewBadge: document.getElementById('consentPreviewBadge'),
+
+    customPasteDialog: document.getElementById('customPasteDialog'),
+    closeCustomBtn: document.getElementById('closeCustomBtn'),
+    cancelCustomBtn: document.getElementById('cancelCustomBtn'),
+    customTextInput: document.getElementById('customTextInput'),
+    customCharCount: document.getElementById('customCharCount'),
+    customFmtProse: document.getElementById('customFmtProse'),
+    customFmtCode: document.getElementById('customFmtCode'),
+    applyCustomBtn: document.getElementById('applyCustomBtn'),
+
+    replayNewSprintBtn: document.getElementById('replayNewSprintBtn'),
+    exportJsonBtn: document.getElementById('exportJsonBtn'),
+    clearSessionBtn: document.getElementById('clearSessionBtn'),
+    footerExportBtn: document.getElementById('footerExportBtn'),
+    footerClearBtn: document.getElementById('footerClearBtn'),
+    replayCameraError: document.getElementById('replayCameraError'),
+    replayCameraErrorText: document.getElementById('replayCameraErrorText'),
+    replayRetryStopBtn: document.getElementById('replayRetryStopBtn'),
+    consentCameraError: document.getElementById('consentCameraError'),
+    consentCameraErrorText: document.getElementById('consentCameraErrorText'),
+    studioToast: document.getElementById('studioToast'),
+  };
+
+  let toastTimer = null;
+  function showToast(msg) {
+    if (!dom.studioToast) return;
+    dom.studioToast.textContent = msg;
+    dom.studioToast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      dom.studioToast.hidden = true;
+    }, 2800);
+  }
+
+  /* ========================================================================
+     Theme Toggle (Warm Paper default <-> Obsidian) & Segmented Pill Thumb
+     ======================================================================== */
+  function setBtnLabel(btn, labelEl, text) {
+    if (!btn) return;
+    if (labelEl && typeof btn.contains === 'function' && btn.contains(labelEl)) {
+      labelEl.textContent = text;
+    } else {
+      btn.textContent = text;
+    }
+  }
+
+  function syncSegmentedThumbs() {
+    if (typeof document.querySelectorAll !== 'function') return;
+    const groups = document.querySelectorAll('.seg-pill-group');
+    if (!groups || typeof groups.forEach !== 'function') return;
+    groups.forEach((group) => {
+      if (!group || typeof group.querySelector !== 'function') return;
+      const thumb = group.querySelector('.seg-thumb');
+      const active = group.querySelector('.is-active');
+      if (!thumb || !active || !active.offsetWidth) {
+        if (group.dataset) delete group.dataset.segReady;
+        return;
+      }
+      thumb.style.width = `${active.offsetWidth}px`;
+      thumb.style.transform = `translate3d(${active.offsetLeft}px, 0, 0)`;
+      if (group.dataset) group.dataset.segReady = 'true';
+    });
+  }
+
+  function applyTheme(nextTheme, persist = true) {
+    const theme = nextTheme === 'obsidian' ? 'obsidian' : 'paper';
+    app.theme = theme;
+    if (document.documentElement && document.documentElement.dataset) {
+      document.documentElement.dataset.theme = theme;
+    }
+    if (dom.body && dom.body.dataset) {
+      dom.body.dataset.theme = theme;
+    }
+    if (typeof document.querySelector === 'function') {
+      const meta = document.querySelector('meta[name="color-scheme"]');
+      if (meta) meta.setAttribute('content', theme === 'obsidian' ? 'dark' : 'light');
+    }
+    if (dom.themePaperBtn) {
+      dom.themePaperBtn.classList.toggle('is-active', theme === 'paper');
+      dom.themePaperBtn.setAttribute('aria-pressed', String(theme === 'paper'));
+    }
+    if (dom.themeObsidianBtn) {
+      dom.themeObsidianBtn.classList.toggle('is-active', theme === 'obsidian');
+      dom.themeObsidianBtn.setAttribute('aria-pressed', String(theme === 'obsidian'));
+    }
+    syncSegmentedThumbs();
+    if (persist) {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem('keycadence-theme', theme);
+        }
+      } catch (_) {}
+    }
+    drawPipPlaceholder(dom.mirrorPipPlaceholder);
+    drawPipPlaceholder(dom.preflightPlaceholder);
+    if (app.state === 'replay') {
+      drawReplayCanvas(false);
+    } else {
+      drawBreathHorizon();
+    }
+  }
+
+  /* ========================================================================
+     Passage Loading & Timed-Mode Seamless Extension
+     ======================================================================== */
+  function loadActivePassage() {
+    if (app.drillActive && app.drillText) {
+      app.activePassageText = app.drillText;
+      app.activePassageTitle = 'Rough Phrase Drill';
+      app.activePassageLang = app.drillIsCode ? 'Code Drill' : 'Composure Drill';
+      dom.body.dataset.mode = app.drillIsCode ? 'code' : 'prose';
+      return;
+    }
+
+    if (app.passageMode === 'custom' && app.customText) {
+      app.activePassageText = app.customText;
+      app.activePassageTitle = 'Custom RAM Text';
+      app.activePassageLang = app.customFormat === 'code' ? 'Custom Code' : 'Custom Prose';
+      dom.body.dataset.mode = app.customFormat === 'code' ? 'code' : 'prose';
+      return;
+    }
+
+    const lib = getLibrary();
+    const list = app.passageMode === 'code' ? lib.code : lib.prose;
+    const idx = app.passageMode === 'code' ? app.codeIndex : app.proseIndex;
+    const item = list[((idx % list.length) + list.length) % list.length];
+    app.activePassageText = item.text;
+    app.activePassageTitle = item.title;
+    app.activePassageLang = item.lang;
+    dom.body.dataset.mode = app.passageMode === 'code' ? 'code' : 'prose';
+  }
+
+  function getActiveText() {
+    if (!app.activePassageText) loadActivePassage();
+    return app.activePassageText;
+  }
+
+  function getApiPassageMode() {
+    if (app.drillActive) return app.drillIsCode ? 'code' : 'prose';
+    if (app.passageMode === 'custom') return app.customFormat === 'code' ? 'code' : 'prose';
+    return app.passageMode === 'code' ? 'code' : 'prose';
+  }
+
+  function getTimedLimitSec() {
+    if (app.drillActive) return null;
+    if (app.sprintMode === '45s') return 45;
+    if (app.sprintMode === '60s') return 60;
+    return null;
+  }
+
+  function maybeExtendTimedPassage() {
+    if (!getTimedLimitSec() || app.drillActive || app.passageMode === 'custom') return;
+    if (app.activePassageText.length - app.cursor > 65) return;
+    const lib = getLibrary();
+    const list = app.passageMode === 'code' ? lib.code : lib.prose;
+    if (list.length <= 1) return;
+    if (app.passageMode === 'code') {
+      app.codeIndex = (app.codeIndex + 1) % list.length;
+      app.activePassageText += '\n' + list[app.codeIndex].text;
+    } else {
+      app.proseIndex = (app.proseIndex + 1) % list.length;
+      app.activePassageText += ' ' + list[app.proseIndex].text;
+    }
+  }
+
+  function advanceToNextPassage() {
+    app.drillActive = false;
+    app.drillText = '';
+    const lib = getLibrary();
+    if (app.passageMode === 'code') {
+      app.codeIndex = (app.codeIndex + 1) % lib.code.length;
+    } else {
+      if (app.passageMode === 'custom') app.passageMode = 'prose';
+      app.proseIndex = (app.proseIndex + 1) % lib.prose.length;
+    }
+    syncModeTabUI();
+    resetFreshSprint();
+    showToast(`Next passage · ${app.activePassageTitle}`);
+  }
+
+  function syncModeTabUI() {
+    if (dom.modeButtons && typeof dom.modeButtons.forEach === 'function') {
+      dom.modeButtons.forEach((b) => {
+        const active = b.dataset.passageMode === app.passageMode;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-pressed', String(active));
+      });
+    }
+    if (dom.sprintModeButtons && typeof dom.sprintModeButtons.forEach === 'function') {
+      dom.sprintModeButtons.forEach((b) => {
+        const active = b.dataset.sprintMode === app.sprintMode;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-pressed', String(active));
+      });
+    }
+    if (dom.body && dom.body.dataset) {
+      dom.body.dataset.sprintMode = app.sprintMode;
+    }
+    syncSegmentedThumbs();
+  }
+
+  /* ========================================================================
+     Circular Alignment Ring / Mirror Placeholder + Server Mirror CPU Gate
+     ======================================================================== */
+  function drawPipPlaceholder(canvas) {
+    if (!canvas || typeof canvas.getContext !== 'function') return;
+    const ctx = canvas.getContext('2d');
+    const pal = getThemePalette(app.theme);
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    ctx.fillStyle = pal.placeholderBg;
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle monochrome head & shoulder silhouette centered inside optical circle
+    ctx.fillStyle = pal.placeholderSilhouette;
+    ctx.beginPath();
+    ctx.arc(w * 0.5, h * 0.42, w * 0.145, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(w * 0.5, h * 0.88, w * 0.30, h * 0.22, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function syncServerMirrorVisibility(visible) {
+    if (previewMode || !app.ownerToken) return;
+    if (app.cameraState !== 'active' && app.cameraState !== 'starting') return;
+    fetch('/api/camera/mirror', {
+      method: 'POST',
+      headers: ownerJsonHeaders(),
+      body: JSON.stringify({ visible: Boolean(visible) }),
+    }).catch(() => {});
+  }
+
+  function isPreflightVisible() {
+    if (app.state === 'replay') return false;
+    if (app.cameraState === 'starting') return true;
+    return Boolean(app.cameraOn && app.state === 'calibrating' && !app.calibrationSkipped);
+  }
+
+  function updatePreflightAndMirrorUI() {
+    const showPreflight = isPreflightVisible();
+    if (dom.preflightStrip) {
+      dom.preflightStrip.hidden = !showPreflight;
+      dom.preflightStrip.dataset.aligned = String(app.framing.status === 'aligned');
+    }
+    if (dom.preflightLens) {
+      dom.preflightLens.dataset.ring = app.framing.ringTone || 'muted';
+    }
+    if (dom.preflightFpsTag) {
+      dom.preflightFpsTag.textContent = app.fps ? `${Math.round(app.fps)} fps` : '-- fps';
+    }
+    if (dom.preflightTitle) {
+      dom.preflightTitle.textContent =
+        app.cameraState === 'starting'
+          ? 'Starting local SmartSpectra camera…'
+          : 'Pre-flight alignment & baseline lock';
+    }
+    if (dom.preflightFramingHint) {
+      dom.preflightFramingHint.textContent =
+        app.cameraState === 'starting'
+          ? 'Waiting for local worker confirmation'
+          : app.framing.label || 'Hold steady in soft front light';
+    }
+
+    const pulseElapsed = Math.round(app.calibration.pulseWarmupElapsedSec || 0);
+    const pulseTarget = Math.max(1, app.calibration.pulseWarmupTargetSec || 12);
+    const breathElapsed = Math.round(app.calibration.breathWarmupElapsedSec || 0);
+    const breathTarget = Math.max(1, app.calibration.breathWarmupTargetSec || 30);
+
+    if (dom.pulseWarmupPill) {
+      dom.pulseWarmupPill.textContent = app.calibration.pulseStable
+        ? 'Pulse locked'
+        : `Pulse ${pulseElapsed}s / ${pulseTarget}s`;
+      dom.pulseWarmupPill.classList.toggle('is-locked', Boolean(app.calibration.pulseStable));
+    }
+    if (dom.pulseLockNote) {
+      dom.pulseLockNote.textContent =
+        app.calibration.pulseStable && app.baselineBpm
+          ? `${Math.round(app.baselineBpm)} bpm base`
+          : 'Resting base';
+    }
+    if (dom.pulseWarmupBar) {
+      const pFrac = app.calibration.pulseStable ? 1 : Math.min(1, pulseElapsed / pulseTarget);
+      dom.pulseWarmupBar.style.transform = `scaleX(${pFrac.toFixed(3)})`;
+    }
+
+    if (dom.breathWarmupPill) {
+      dom.breathWarmupPill.textContent = app.calibration.breathStable
+        ? 'Breath locked'
+        : `Breath ${breathElapsed}s / ${breathTarget}s`;
+      dom.breathWarmupPill.classList.toggle('is-locked', Boolean(app.calibration.breathStable));
+    }
+    if (dom.breathLockNote) {
+      dom.breathLockNote.textContent = app.calibration.breathStable ? 'Trace active' : 'Chest trace';
+    }
+    if (dom.breathWarmupBar) {
+      const bFrac = app.calibration.breathStable ? 1 : Math.min(1, breathElapsed / breathTarget);
+      dom.breathWarmupBar.style.transform = `scaleX(${bFrac.toFixed(3)})`;
+    }
+
+    if (dom.sessionBudgetNote) {
+      if (typeof app.cameraBudgetRemainingMs === 'number' && typeof app.cameraBudgetMs === 'number' && app.cameraBudgetMs > 0) {
+        const usedSec = Math.max(0, (app.cameraBudgetMs - app.cameraBudgetRemainingMs) / 1000);
+        const capSec = app.cameraBudgetMs / 1000;
+        dom.sessionBudgetNote.textContent = `Session ${formatClockSec(usedSec).slice(0, 5)} / ${formatClockSec(capSec).slice(0, 5)}`;
+      } else {
+        dom.sessionBudgetNote.textContent = 'Zero estimates shown before lock';
+      }
+    }
+
+    if (showPreflight && !app.hasLiveVideoFrame) {
+      if (dom.preflightMirrorImg) dom.preflightMirrorImg.hidden = true;
+      if (dom.preflightPlaceholder) {
+        dom.preflightPlaceholder.hidden = false;
+        drawPipPlaceholder(dom.preflightPlaceholder);
+      }
+    }
+
+    // Upper-right compact circular alignment ring (hidden while Pre-Flight expanded to avoid duplicate mirrors)
+    const shouldShowCornerPip = app.cameraOn && app.pipVisible && !showPreflight && app.state !== 'replay';
+    if (dom.mirrorPip) dom.mirrorPip.hidden = !shouldShowCornerPip;
+    if (dom.pipToggleBtn) {
+      dom.pipToggleBtn.hidden = !app.cameraOn || app.pipVisible || showPreflight || app.state === 'replay';
+      dom.pipToggleBtn.setAttribute('aria-pressed', String(app.pipVisible));
+    }
+    if (dom.pipToggleLabel) {
+      dom.pipToggleLabel.textContent = app.pipVisible ? 'Mirror' : 'Show Mirror';
+    }
+    if (dom.mirrorPipFrame) {
+      dom.mirrorPipFrame.dataset.ring = app.framing.ringTone || 'muted';
+    }
+    if (dom.pipStatusText) {
+      const fpsStr = app.fps ? `${Math.round(app.fps)} fps` : null;
+      const short =
+        app.cameraState === 'error'
+          ? 'Camera error'
+          : app.cameraState === 'stopping'
+            ? 'Stopping…'
+            : app.cameraState === 'starting'
+              ? 'Starting…'
+              : app.framing.shortLabel || 'Hold steady';
+      dom.pipStatusText.textContent =
+        fpsStr && !short.includes('fps') && app.cameraOn ? `${fpsStr} · ${short}` : short;
+    }
+
+    if (shouldShowCornerPip && !app.hasLiveVideoFrame) {
+      if (dom.mirrorPipImg) dom.mirrorPipImg.hidden = true;
+      if (dom.mirrorPipPlaceholder) {
+        dom.mirrorPipPlaceholder.hidden = false;
+        drawPipPlaceholder(dom.mirrorPipPlaceholder);
+      }
+    }
+  }
+
+  /* ========================================================================
+     Typing Runway Rendering & 60fps GPU Caret Tracking
+     ======================================================================== */
+  function renderRunway() {
+    const text = getActiveText();
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      const span = document.createElement('span');
+      span.className = 'ch';
+      if (ch === '\n') {
+        span.textContent = '↵\n';
+        span.classList.add('is-newline-glyph');
+      } else {
+        span.textContent = ch;
+      }
+      if (i < app.cursor) {
+        if (app.autoIndentSet.has(i)) {
+          span.classList.add('is-auto-indent');
+        } else {
+          span.classList.add(app.wrongSet.has(i) ? 'is-wrong' : 'is-correct');
+        }
+      } else if (i === app.cursor) {
+        span.classList.add('is-active');
+      }
+      frag.appendChild(span);
+    }
+    dom.runwayText.replaceChildren(frag);
+    updateCaretPosition();
+    updateProgress();
+    updatePassageMeta();
+  }
+
+  function updateCaretPosition() {
+    if (!dom.runwayText || !dom.typingRunway || !dom.smoothCaret || !dom.caretHalo) return;
+    const spans = dom.runwayText.children;
+    if (!spans.length) return;
+    const runwayRect = dom.typingRunway.getBoundingClientRect();
+    const targetSpan = spans[Math.min(app.cursor, spans.length - 1)];
+    if (!targetSpan) return;
+    const rect = targetSpan.getBoundingClientRect();
+
+    let x = rect.left - runwayRect.left;
+    if (app.cursor >= spans.length) {
+      x = rect.right - runwayRect.left;
+    }
+    const y = rect.top - runwayRect.top + 3;
+    const h = Math.max(24, rect.height - 6);
+    const haloY = y + h * 0.5;
+    app.caretPos = { x, y: haloY };
+
+    dom.smoothCaret.style.height = `${h}px`;
+    dom.smoothCaret.style.transform = `translate3d(${x - 1}px, ${y}px, 0)`;
+    dom.caretHalo.style.transform = `translate3d(${x}px, ${haloY}px, 0)`;
+  }
+
+  function updateProgress() {
+    if (!dom.progressFill) return;
+    const limitSec = getTimedLimitSec();
+    let ratio = 0;
+    if (limitSec && app.sprintStartMs) {
+      const elapsed = Math.max(0, (performance.now() - app.sprintStartMs) / 1000);
+      ratio = Math.max(0, Math.min(1, elapsed / limitSec));
+    } else {
+      ratio = Math.max(0, Math.min(1, app.cursor / Math.max(1, getActiveText().length)));
+    }
+    dom.progressFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+  }
+
+  function updatePassageMeta() {
+    const text = getActiveText();
+    if (dom.passageCaption) {
+      if (app.drillActive) {
+        dom.passageCaption.textContent = `Composure Drill · ${text.length} chars`;
+      } else if (app.passageMode === 'custom') {
+        dom.passageCaption.textContent = `${app.activePassageLang} · RAM only`;
+      } else {
+        const lib = getLibrary();
+        const list = app.passageMode === 'code' ? lib.code : lib.prose;
+        const idx = (app.passageMode === 'code' ? app.codeIndex : app.proseIndex) % list.length;
+        dom.passageCaption.textContent = `${app.activePassageLang} · ${app.activePassageTitle} (${idx + 1}/${list.length})`;
+      }
+    }
+    if (dom.drillBanner) {
+      dom.drillBanner.hidden = !app.drillActive;
+    }
+    updateSprintClockMeta();
+  }
+
+  function updateSprintClockMeta() {
+    if (!dom.sprintClockMeta) return;
+    const text = getActiveText();
+    const limitSec = getTimedLimitSec();
+    const elapsedSec =
+      previewMode && typeof app.previewElapsedSec === 'number'
+        ? app.previewElapsedSec
+        : app.sprintStartMs
+          ? Math.max(0, (performance.now() - app.sprintStartMs) / 1000)
+          : 0;
+    if (limitSec) {
+      const rem = Math.max(0, limitSec - elapsedSec);
+      dom.sprintClockMeta.textContent = `${formatClockSec(rem)} left · ${app.cursor} chars`;
+    } else if (app.sprintMode === 'zen') {
+      dom.sprintClockMeta.textContent = `Zen · ${app.cursor} / ${text.length} chars`;
+    } else {
+      dom.sprintClockMeta.textContent = `${formatClockSec(elapsedSec)} · ${app.cursor} / ${text.length} chars`;
+    }
+  }
+
+  /* ========================================================================
+     Owner Auth & Camera Lifecycle Error Surfaces
+     ======================================================================== */
+  function ownerHeaders() {
+    const h = {};
+    if (app.ownerToken) h['X-KeyCadence-Owner'] = app.ownerToken;
+    return h;
+  }
+
+  function ownerJsonHeaders() {
+    return {
+      'Content-Type': 'application/json',
+      ...ownerHeaders(),
+    };
+  }
+
+  function getPersistentCameraErrorGuidance() {
+    const detail =
+      app.cameraError && app.cameraError.message
+        ? app.cameraError.message
+        : 'Camera teardown unconfirmed';
+    return `Camera error: ${detail} — click Retry Stop (Esc) or close the local server to release camera hardware.`;
+  }
+
+  function updateCameraErrorSurfaces() {
+    const isError = app.cameraState === 'error';
+    const isStopping = app.cameraState === 'stopping';
+    const showSurface = isError || isStopping;
+    const detail =
+      app.cameraError && app.cameraError.message
+        ? app.cameraError.message
+        : 'hardware release unconfirmed';
+    const msg = isStopping
+      ? `Stopping camera — waiting for confirmed hardware release (${detail}; close the local server if release fails).`
+      : isError
+        ? getPersistentCameraErrorGuidance()
+        : '';
+
+    if (dom.replayCameraError) {
+      dom.replayCameraError.hidden = !showSurface;
+      if (dom.replayCameraErrorText) dom.replayCameraErrorText.textContent = msg;
+    }
+    if (dom.replayRetryStopBtn) {
+      dom.replayRetryStopBtn.disabled = isStopping;
+      dom.replayRetryStopBtn.innerHTML = isStopping ? 'Stopping…' : 'Retry Stop <kbd>Esc</kbd>';
+    }
+    if (dom.consentCameraError) {
+      dom.consentCameraError.hidden = !showSurface;
+      if (dom.consentCameraErrorText) dom.consentCameraErrorText.textContent = msg;
+    }
+  }
+
+  function updateModalControls() {
+    if (!dom.confirmCameraBtn) return;
+    const isCameraBusyOrActive =
+      app.cameraState === 'active' || app.cameraState === 'starting' || app.cameraState === 'stopping';
+    const showStop =
+      !previewMode &&
+      (app.cameraState === 'active' ||
+        app.cameraState === 'starting' ||
+        app.cameraState === 'stopping' ||
+        app.cameraState === 'error');
+
+    if (dom.modalStopCameraBtn) {
+      dom.modalStopCameraBtn.hidden = !showStop;
+      dom.modalStopCameraBtn.disabled = app.cameraState === 'stopping';
+      dom.modalStopCameraBtn.innerHTML =
+        app.cameraState === 'stopping'
+          ? 'Stopping…'
+          : app.cameraState === 'error'
+            ? 'Retry Stop <kbd>Esc</kbd>'
+            : 'Stop Camera <kbd>Esc</kbd>';
+    }
+
+    updateCameraErrorSurfaces();
+
+    if (dom.consentPreviewBadge) {
+      dom.consentPreviewBadge.hidden = !previewMode;
+    }
+
+    if (previewMode) {
+      dom.consentCheck.disabled = true;
+      dom.confirmCameraBtn.disabled = true;
+      setBtnLabel(dom.confirmCameraBtn, dom.confirmCameraLabel, 'Camera Disabled (Preview)');
+      return;
+    }
+
+    dom.consentCheck.disabled = isCameraBusyOrActive || app.ownerConflict;
+    if (app.ownerConflict) {
+      dom.confirmCameraBtn.disabled = true;
+      setBtnLabel(dom.confirmCameraBtn, dom.confirmCameraLabel, 'Owned by Another Tab');
+    } else if (app.cameraState === 'starting') {
+      dom.confirmCameraBtn.disabled = true;
+      setBtnLabel(dom.confirmCameraBtn, dom.confirmCameraLabel, 'Starting Camera…');
+    } else if (app.cameraState === 'stopping') {
+      dom.confirmCameraBtn.disabled = true;
+      setBtnLabel(dom.confirmCameraBtn, dom.confirmCameraLabel, 'Stopping Camera…');
+    } else if (app.cameraState === 'active') {
+      dom.confirmCameraBtn.disabled = true;
+      setBtnLabel(dom.confirmCameraBtn, dom.confirmCameraLabel, 'Camera Active');
+    } else {
+      setBtnLabel(dom.confirmCameraBtn, dom.confirmCameraLabel, 'Start Camera Session');
+      dom.confirmCameraBtn.disabled = !dom.consentCheck.checked;
+    }
+  }
+
+  /* ========================================================================
+     Telemetry UI Sync (Zero Faked Physiology)
+     ======================================================================== */
+  function updateTelemetryUI() {
+    app.cameraOn = app.cameraState === 'active';
+    dom.body.dataset.state = app.state;
+    dom.body.dataset.camera = app.cameraState === 'active' ? 'on' : app.cameraState;
+    if (dom.brandReplayTag) dom.brandReplayTag.hidden = app.state !== 'replay';
+    if (dom.topNewSprintBtn) {
+      dom.topNewSprintBtn.hidden = !(app.state === 'replay' && app.cameraState === 'off');
+    }
+
+    // Zen mode hides WPM speed pressure cleanly
+    const isZen = app.sprintMode === 'zen' && !app.drillActive;
+    if (dom.wpmCluster) dom.wpmCluster.hidden = isZen;
+    if (dom.zenModeTag) dom.zenModeTag.hidden = !isZen;
+
+    dom.liveWpm.textContent = String(Math.round(app.wpm));
+    dom.liveAcc.textContent = `${app.acc.toFixed(1)}%`;
+
+    if (previewMode) {
+      dom.camStatusText.textContent = app.cameraOn ? 'Camera On' : 'Camera Off';
+      setBtnLabel(dom.camToggleBtn, dom.camToggleLabel, app.cameraOn ? 'Preview Active' : 'Preview Only');
+      dom.camToggleBtn.disabled = true;
+      dom.camToggleBtn.hidden = app.state === 'replay';
+      dom.camToggleBtn.title = 'Camera controls are disabled in offline sample previews';
+    } else if (app.cameraState === 'starting') {
+      dom.camStatusText.textContent = 'Starting…';
+      setBtnLabel(dom.camToggleBtn, dom.camToggleLabel, 'Stop Camera (Esc)');
+      dom.camToggleBtn.disabled = false;
+      dom.camToggleBtn.hidden = false;
+      dom.camToggleBtn.title = 'Cancel camera startup (Esc)';
+    } else if (app.cameraState === 'stopping') {
+      dom.camStatusText.textContent = 'Stopping…';
+      setBtnLabel(dom.camToggleBtn, dom.camToggleLabel, 'Stopping…');
+      dom.camToggleBtn.disabled = true;
+      dom.camToggleBtn.hidden = false;
+      dom.camToggleBtn.title = 'Waiting for confirmed camera hardware release';
+    } else if (app.cameraState === 'error') {
+      dom.camStatusText.textContent = 'Camera Error';
+      setBtnLabel(dom.camToggleBtn, dom.camToggleLabel, 'Retry Stop (Esc)');
+      dom.camToggleBtn.disabled = false;
+      dom.camToggleBtn.hidden = false;
+      dom.camToggleBtn.title = app.cameraError?.message || 'Camera error — retry stop or close server';
+    } else if (app.cameraState === 'active') {
+      dom.camStatusText.textContent = 'Camera On';
+      setBtnLabel(dom.camToggleBtn, dom.camToggleLabel, 'Stop Camera (Esc)');
+      dom.camToggleBtn.disabled = false;
+      dom.camToggleBtn.hidden = false;
+      dom.camToggleBtn.title = 'Stop camera immediately (Esc)';
+    } else {
+      dom.camStatusText.textContent = app.ownerConflict ? 'Session Owned Elsewhere' : 'Camera Off';
+      setBtnLabel(dom.camToggleBtn, dom.camToggleLabel, 'Enable Camera');
+      dom.camToggleBtn.disabled = app.ownerConflict;
+      dom.camToggleBtn.hidden = false;
+      dom.camToggleBtn.title = app.ownerConflict
+        ? 'Another KeyCadence tab owns this local session'
+        : 'Enable local camera with consent';
+    }
+
+    updateModalControls();
+
+    const sightlineLabel = app.cameraOn
+      ? app.framing.label
+      : app.cameraState === 'starting'
+        ? 'Starting local camera…'
+        : app.cameraState === 'stopping'
+          ? 'Stopping camera — waiting for release…'
+          : app.cameraState === 'error'
+            ? 'Camera error'
+            : app.framing.label;
+    dom.sightlineText.textContent = sightlineLabel;
+    dom.sightlineDot.dataset.tone = app.cameraOn
+      ? app.framing.ringTone
+      : app.cameraState === 'error'
+        ? 'amber'
+        : '';
+
+    const showBreathMetric = Boolean(
+      app.cameraOn &&
+        app.state !== 'calibrating' &&
+        ((app.state === 'tension' && app.calibration.breathStable) ||
+          (app.calibration.breathRateStable && app.breathRate !== null))
+    );
+    const showBlinkMetric = Boolean(
+      app.cameraOn && app.calibration.blinkStable && app.blinkRate !== null
+    );
+    if (dom.signalBreath) dom.signalBreath.hidden = !showBreathMetric;
+    if (dom.signalBlink) dom.signalBlink.hidden = !showBlinkMetric;
+
+    if (dom.horizonHoldLegendText) {
+      dom.horizonHoldLegendText.textContent =
+        app.state === 'tension' && app.breathHoldSec > 0
+          ? `Hold ${app.breathHoldSec.toFixed(1)}s`
+          : 'Hold';
+    }
+
+    // Play a subtle one-shot harmonic ping when entering tension state
+    if (app.prevState !== 'tension' && app.state === 'tension' && !previewMode) {
+      app.audio.playBreathLockPing();
+    }
+    app.prevState = app.state;
+
+    // Honest vitals rendering — NEVER show fake estimates when off/starting/stopping/error/calibrating
+    if (!app.cameraOn) {
+      dom.flowBadgeText.textContent =
+        app.cameraState === 'starting'
+          ? 'Starting local camera…'
+          : app.cameraState === 'stopping'
+            ? 'Releasing camera hardware…'
+            : app.cameraState === 'error'
+              ? 'Teardown unconfirmed — retry Stop (Esc)'
+              : app.streakWords > 0
+                ? `${app.multiplier.toFixed(1)}× flow · ${app.streakWords} words`
+                : 'Keyboard-only · ready';
+      dom.pulseDeltaVal.textContent = '--';
+      dom.breathStateVal.textContent = '--';
+      dom.breathStateUnit.textContent = 'br/m';
+      dom.blinkRateVal.textContent = '--';
+      if (dom.warmupPills) dom.warmupPills.hidden = true;
+      dom.keyboardExhaleBtn.hidden = true;
+      const errDetail =
+        app.cameraError && app.cameraError.message
+          ? app.cameraError.message
+          : 'Camera teardown unconfirmed';
+      dom.subcueText.innerHTML =
+        app.cameraState === 'error'
+          ? `Camera error: <strong>${escapeHtml(errDetail)}</strong> — click <strong>Retry Stop</strong> (<kbd>Esc</kbd>) or close server`
+          : app.cameraState === 'starting'
+            ? 'Waiting for local SmartSpectra worker confirmation…'
+            : app.cameraState === 'stopping'
+              ? 'Waiting for confirmed camera hardware release…'
+              : 'Type to begin · Enable Camera anytime for live breath &amp; pulse cadence';
+      dom.horizonDetail.textContent =
+        app.cameraState === 'error'
+          ? 'Camera error · teardown unconfirmed — retry Stop or close server'
+          : app.cameraState === 'starting'
+            ? 'Starting camera · waiting for local worker confirmation'
+            : app.cameraState === 'stopping'
+              ? 'Stopping camera · waiting for confirmed hardware release'
+              : 'Camera off · enable local camera with consent to stream live chest cadence';
+      if (app.state === 'replay' && app.replayModel) {
+        renderReplayHeaderAndInsights(app.replayModel);
+        drawReplayCanvas(false);
+      }
+      updatePreflightAndMirrorUI();
+      return;
+    }
+
+    if (app.state === 'calibrating') {
+      dom.flowBadgeText.textContent = 'Calibrating resting baseline';
+      dom.pulseDeltaVal.textContent = '--';
+      dom.breathStateVal.textContent = '--';
+      dom.breathStateUnit.textContent = 'br/m';
+      dom.blinkRateVal.textContent = app.blinkRate !== null ? String(app.blinkRate) : '--';
+      if (dom.warmupPills) dom.warmupPills.hidden = false;
+      dom.keyboardExhaleBtn.hidden = true;
+      dom.subcueText.innerHTML =
+        'Calibrating personal resting baseline — signals appear only once <strong>stable</strong> (12s pulse · 30s breath)';
+      dom.horizonDetail.textContent =
+        'Calibrating · waiting for stable chest signal (no estimates shown before lock)';
+      updatePreflightAndMirrorUI();
+      return;
+    }
+
+    if (dom.warmupPills) dom.warmupPills.hidden = true;
+
+    if (app.state === 'tension') {
+      dom.flowBadgeText.textContent = `Breath paused ${app.breathHoldSec.toFixed(1)}s — smooth exhale clears`;
+      dom.pulseDeltaVal.textContent =
+        app.pulseDelta !== null ? formatSignedBpm(app.pulseDelta) : '--';
+      dom.breathStateVal.textContent =
+        app.breathRate !== null ? app.breathRate.toFixed(1) : `${app.breathHoldSec.toFixed(1)}s`;
+      dom.breathStateUnit.textContent = app.breathRate !== null ? 'br/m' : 'hold';
+      dom.blinkRateVal.textContent = app.blinkRate !== null ? String(app.blinkRate) : '--';
+      dom.subcueText.textContent = 'Warm halo eases automatically on your next unhurried exhale';
+      dom.keyboardExhaleBtn.hidden = false;
+      const baseNote = app.baselineBpm ? `${Math.round(app.baselineBpm)} bpm base` : 'resting base';
+      const pulseNote =
+        app.pulseDelta !== null ? ` · pulse ${formatSignedBpm(app.pulseDelta)} bpm vs ${baseNote}` : '';
+      dom.horizonDetail.textContent = `Breath hold ${app.breathHoldSec.toFixed(1)}s${pulseNote} · exhale clears automatically`;
+      updatePreflightAndMirrorUI();
+      return;
+    }
+
+    // Calm Flow with active camera
+    dom.flowBadgeText.textContent =
+      app.streakWords > 0
+        ? `${app.multiplier.toFixed(1)}× steady flow · ${app.streakWords} words`
+        : 'Baseline locked · steady cadence';
+    dom.pulseDeltaVal.textContent =
+      app.pulseDelta !== null ? formatSignedBpm(app.pulseDelta) : '--';
+    dom.breathStateVal.textContent = app.breathRate !== null ? app.breathRate.toFixed(1) : '--';
+    dom.breathStateUnit.textContent = 'br/m';
+    dom.blinkRateVal.textContent = app.blinkRate !== null ? String(app.blinkRate) : '--';
+    dom.keyboardExhaleBtn.hidden = true;
+    dom.subcueText.innerHTML =
+      'Steady rhythm within resting baseline — type naturally or press <kbd>Alt+N</kbd> for next passage';
+    const baseText = app.baselineBpm ? `resting base ${Math.round(app.baselineBpm)} bpm` : 'baseline calibrating';
+    dom.horizonDetail.textContent = app.calibration.breathStable
+      ? `Live chest cadence · ${baseText} · stable`
+      : `Pulse locked (${baseText}) · waiting for stable chest breath trace`;
+    updatePreflightAndMirrorUI();
+  }
+
+  /* ========================================================================
+     State Transitions & Server Snapshot Application
+     ======================================================================== */
+  function stopReplayPlayback() {
+    app.replayPlaying = false;
+    updateReplayTransportUI();
+  }
+
+  function showView(nextState) {
+    if (nextState !== 'replay') {
+      stopReplayPlayback();
+    }
+    app.state = nextState;
+    dom.body.dataset.state = nextState;
+
+    if (nextState === 'replay') {
+      dom.typingStage.hidden = true;
+      dom.replayStage.hidden = false;
+      app.replayRenderedModel = null;
+      const model = getActiveReplayModel();
+      renderReplayHeaderAndInsights(model);
+      renderDrillAndDeltaSection(model);
+      renderRamHistoryRail();
+      updateReplayTransportUI();
+      updateTelemetryUI();
+      requestAnimationFrame(() => {
+        drawReplayCanvas(true);
+      });
+      return;
+    }
+
+    dom.replayStage.hidden = true;
+    dom.typingStage.hidden = false;
+    loadActivePassage();
+    renderRunway();
+    updateTelemetryUI();
+    requestAnimationFrame(() => {
+      updateCaretPosition();
+      drawBreathHorizon();
+    });
+  }
+
+  function applyServerSnapshot(snap) {
+    if (!snap || typeof snap !== 'object' || previewMode) return;
+    const incomingState =
+      typeof snap.cameraState === 'string'
+        ? snap.cameraState
+        : snap.cameraActive
+          ? 'active'
+          : 'off';
+
+    if (app.pendingStartInFlight && app.cameraState === 'starting' && incomingState === 'off') {
+      app.cameraState = 'starting';
+    } else {
+      app.cameraState = incomingState;
+    }
+    app.cameraOn = app.cameraState === 'active';
+    app.cameraError = snap.cameraError || null;
+    if (typeof snap.fps === 'number' && Number.isFinite(snap.fps)) {
+      app.fps = snap.fps;
+    }
+    if (typeof snap.sessionLimitMs === 'number' && Number.isFinite(snap.sessionLimitMs)) {
+      app.cameraBudgetMs = snap.sessionLimitMs;
+    } else if (typeof snap.cameraBudgetMs === 'number' && Number.isFinite(snap.cameraBudgetMs)) {
+      app.cameraBudgetMs = snap.cameraBudgetMs;
+    }
+    if (typeof snap.sessionElapsedMs === 'number' && Number.isFinite(snap.sessionElapsedMs) && app.cameraBudgetMs) {
+      app.cameraBudgetRemainingMs = Math.max(0, app.cameraBudgetMs - snap.sessionElapsedMs);
+    } else if (typeof snap.cameraBudgetRemainingMs === 'number' && Number.isFinite(snap.cameraBudgetRemainingMs)) {
+      app.cameraBudgetRemainingMs = snap.cameraBudgetRemainingMs;
+    }
+    if (typeof snap.mirrorVisible === 'boolean' && app.cameraOn) {
+      app.pipVisible = snap.mirrorVisible;
+    }
+
+    if (!app.cameraOn) {
+      app.hasLiveVideoFrame = false;
+      app.calibratingPreviewTrace = [];
+      app.calibrationSkipped = false;
+      app.baselineLockChimePlayed = false;
+      if (dom.mirrorPipImg) {
+        dom.mirrorPipImg.removeAttribute('src');
+        dom.mirrorPipImg.hidden = true;
+      }
+      if (dom.preflightMirrorImg) {
+        dom.preflightMirrorImg.removeAttribute('src');
+        dom.preflightMirrorImg.hidden = true;
+      }
+    }
+
+    const nowPerf = performance.now();
+    if (typeof snap.elapsedSec === 'number' && Number.isFinite(snap.elapsedSec)) {
+      app.sessionClockOriginMs = nowPerf - snap.elapsedSec * 1000;
+    }
+    if (snap.framing) app.framing = snap.framing;
+
+    const wasBothLocked = Boolean(app.calibration.pulseStable && app.calibration.breathStable);
+    if (snap.calibration) {
+      app.calibration = snap.calibration;
+      if (snap.calibration.pulseStable) app.lastPulseUpdatePerfMs = nowPerf;
+      else app.lastPulseUpdatePerfMs = null;
+      if (snap.calibration.breathStable) app.lastBreathTraceUpdatePerfMs = nowPerf;
+      else app.lastBreathTraceUpdatePerfMs = null;
+      if (snap.calibration.breathRateStable) app.lastBreathRateUpdatePerfMs = nowPerf;
+      else app.lastBreathRateUpdatePerfMs = null;
+      if (snap.calibration.blinkStable) app.lastBlinkUpdatePerfMs = nowPerf;
+      else app.lastBlinkUpdatePerfMs = null;
+    }
+
+    const nowBothLocked = Boolean(app.calibration.pulseStable && app.calibration.breathStable);
+    if (app.cameraOn && nowBothLocked && !wasBothLocked && !app.baselineLockChimePlayed) {
+      app.baselineLockChimePlayed = true;
+      app.audio.playBaselineLocked();
+      showToast('Pulse & breath baseline locked — studio ready');
+      if (app.state !== 'replay' && dom.typingRunway && typeof dom.typingRunway.focus === 'function') {
+        dom.typingRunway.focus();
+      }
+    }
+
+    if (snap.vitals) {
+      app.baselineBpm = snap.vitals.baselineBpm;
+      app.pulseDelta = snap.vitals.pulseDeltaBpm;
+      app.breathRate = snap.vitals.breathRateBpm;
+      app.breathHoldSec = snap.vitals.breathHoldSec || 0;
+      app.blinkRate = snap.vitals.blinkRatePerMin;
+    }
+    app.activeHoldStartSec =
+      typeof snap.activeHoldStartSec === 'number' && Number.isFinite(snap.activeHoldStartSec)
+        ? snap.activeHoldStartSec
+        : null;
+    if (Array.isArray(snap.upperTrace)) {
+      app.liveUpperTrace = snap.upperTrace;
+    }
+
+    // Optional uncalibrated warm-up motion preview (strictly quarantined from stable metrics)
+    const rawCalibPreview =
+      snap.calibratingPreview && Array.isArray(snap.calibratingPreview.upperTracePreview)
+        ? snap.calibratingPreview.upperTracePreview
+        : Array.isArray(snap.upperTracePreview)
+          ? snap.upperTracePreview
+          : Array.isArray(snap.calibratingPreview)
+            ? snap.calibratingPreview
+            : snap.calibratingPreview && Array.isArray(snap.calibratingPreview.upperTrace)
+              ? snap.calibratingPreview.upperTrace
+              : null;
+    if (rawCalibPreview && !app.calibration.breathStable) {
+      app.calibratingPreviewTrace = rawCalibPreview;
+    } else if (app.calibration.breathStable) {
+      app.calibratingPreviewTrace = [];
+    }
+
+    if (Array.isArray(snap.recentPulse)) app.livePulseHistory = snap.recentPulse;
+    if (Array.isArray(snap.recentBlinks)) app.liveBlinks = snap.recentBlinks;
+    if (Array.isArray(snap.recentKeystrokes)) app.liveKeystrokes = snap.recentKeystrokes;
+
+    if (app.state !== 'replay') {
+      app.state = snap.state || 'calm';
+    }
+    updateTelemetryUI();
+    if (app.state !== 'replay') {
+      requestAnimationFrame(() => {
+        updateCaretPosition();
+        drawBreathHorizon();
+      });
+    }
+  }
+
+  function resetFreshSprint(options = {}) {
+    stopReplayPlayback();
+    if (!options.keepDrill) {
+      app.drillActive = false;
+      app.drillText = '';
+    }
+    app.cursor = 0;
+    app.wrongSet.clear();
+    app.autoIndentSet.clear();
+    app.liveTypedCount = 0;
+    app.liveErrors = 0;
+    app.sprintStartMs = null;
+    app.sprintWpmSamples = [];
+    app.sprintTypos = [];
+    app.sprintKeyTimeline = [];
+    app.sprintCompleting = false;
+    app.sprintFirstKeySent = false;
+    app.replayModel = null;
+    app.streakWords = 0;
+    app.multiplier = 1.0;
+    app.wpm = 0;
+    app.acc = 100.0;
+    if (!app.cameraOn) {
+      app.baselineBpm = null;
+      app.pulseDelta = null;
+      app.breathRate = null;
+      app.breathHoldSec = 0;
+      app.blinkRate = null;
+      app.liveUpperTrace = [];
+      app.calibratingPreviewTrace = [];
+      app.livePulseHistory = [];
+      app.liveBlinks = [];
+      app.liveKeystrokes = [];
+      app.activeHoldStartSec = null;
+    }
+    loadActivePassage();
+    if (!previewMode && app.ownerToken) {
+      fetch('/api/session/sprint/reset', {
+        method: 'POST',
+        headers: ownerJsonHeaders(),
+        body: JSON.stringify({ mode: getApiPassageMode() }),
+      }).catch(() => {});
+    }
+    if (app.state === 'replay') {
+      showView(app.cameraOn && app.calibration.isCalibrating ? 'calibrating' : 'calm');
+    } else {
+      renderRunway();
+      updateTelemetryUI();
+    }
+    if (dom.typingRunway && typeof dom.typingRunway.focus === 'function') {
+      dom.typingRunway.focus();
+    }
+  }
+
+  async function finishLiveSprint() {
+    if (app.sprintCompleting) return;
+    app.sprintCompleting = true;
+    const wasDrill = app.drillActive;
+    const completedPassage = getActiveText();
+    const actualDurationSec = app.sprintStartMs
+      ? +Math.max(0.5, (performance.now() - app.sprintStartMs) / 1000).toFixed(1)
+      : 0;
+    const apiMode = getApiPassageMode();
+
+    const typingData = {
+      mode: apiMode,
+      durationSec: actualDurationSec,
+      finalWpm: Math.round(app.wpm),
+      finalAcc: +app.acc.toFixed(1),
+      wpmSamples: [...app.sprintWpmSamples],
+      typos: [...app.sprintTypos],
+      cameraUsed: Boolean(
+        app.cameraOn ||
+          app.baselineBpm !== null ||
+          app.liveUpperTrace.length > 0 ||
+          app.livePulseHistory.length > 0 ||
+          app.liveBlinks.length > 0
+      ),
+    };
+
+    let exportData = null;
+    let usedTypingFallback = false;
+    let syncErrorMessage = null;
+    if (!previewMode && app.ownerToken) {
+      try {
+        const compRes = await fetch('/api/session/sprint/complete', {
+          method: 'POST',
+          headers: ownerJsonHeaders(),
+          body: JSON.stringify(typingData),
+        });
+        if (compRes.ok) {
+          const compJson = await compRes.json();
+          if (compJson && compJson.summary) exportData = compJson.summary;
+        } else {
+          const errJson = await compRes.json().catch(() => ({}));
+          syncErrorMessage = errJson.error || `Sprint sync failed (HTTP ${compRes.status})`;
+        }
+      } catch (_) {
+        syncErrorMessage = 'Local server unreachable during sprint completion';
+      }
+      if (!exportData) {
+        try {
+          const res = await fetch('/api/session/export', { headers: ownerHeaders() });
+          if (res.ok) {
+            const expJson = await res.json();
+            const candidateSprint = expJson && typeof expJson === 'object' ? expJson.sprint : null;
+            const matchesCompletedSprint = Boolean(
+              candidateSprint &&
+                typeof candidateSprint === 'object' &&
+                candidateSprint.mode === typingData.mode &&
+                candidateSprint.finalWpm === typingData.finalWpm &&
+                typeof candidateSprint.durationSec === 'number' &&
+                Math.abs(candidateSprint.durationSec - typingData.durationSec) <= 2.0
+            );
+            if (matchesCompletedSprint) {
+              exportData = candidateSprint;
+            } else {
+              syncErrorMessage =
+                syncErrorMessage || 'Server replay export returned no matching completed sprint';
+            }
+          } else {
+            const errJson = await res.json().catch(() => ({}));
+            syncErrorMessage = errJson.error || syncErrorMessage || `Export fallback failed (HTTP ${res.status})`;
+          }
+        } catch (_) {
+          syncErrorMessage = syncErrorMessage || 'Local server unreachable during replay export';
+        }
+      }
+      if (!exportData) {
+        usedTypingFallback = true;
+      }
+    }
+
+    const replayInputTyping = {
+      ...typingData,
+      ...(usedTypingFallback ? { cameraUsed: false, typingOnlyFallback: true } : {}),
+      langLabel: app.activePassageLang,
+      passageText: completedPassage,
+      keyTimeline: [...app.sprintKeyTimeline],
+      fps: app.fps,
+      breathRateBpm:
+        !usedTypingFallback && app.calibration.breathRateStable && typeof app.breathRate === 'number'
+          ? app.breathRate
+          : null,
+    };
+    const model = buildReplayModel(exportData, replayInputTyping);
+    model.isDrillRetry = wasDrill;
+
+    if (wasDrill && app.drillBaselineAttempt) {
+      app.lastAttemptDelta = computeAttemptDelta(app.drillBaselineAttempt, model);
+      model.attemptDelta = app.lastAttemptDelta;
+    } else {
+      app.lastAttemptDelta = null;
+      app.drillBaselineAttempt = null;
+    }
+    app.drillActive = false;
+    app.drillText = '';
+
+    // Append to 5-sprint transient RAM history rail (never written to disk)
+    app.sprintCounter += 1;
+    model.sprintNumber = app.sprintCounter;
+    app.ramHistory.push({
+      id: app.sprintCounter,
+      model,
+    });
+    if (app.ramHistory.length > 5) {
+      app.ramHistory.shift();
+    }
+    app.activeHistoryIdx = app.ramHistory.length - 1;
+
+    app.replayModel = model;
+    app.scrubTimeSec = model.initialScrubTimeSec;
+    app.sprintCompleting = false;
+    showView('replay');
+    if (usedTypingFallback) {
+      showToast(
+        syncErrorMessage
+          ? `${syncErrorMessage} — showing typing-only summary`
+          : 'Could not sync replay with local server — showing typing-only summary'
+      );
+    } else if (wasDrill) {
+      showToast('Drill Attempt 2 complete — compare Attempt 1 vs Attempt 2 delta');
+    } else {
+      showToast('Sprint complete — Composure Replay ready');
+    }
+  }
+
+  /* ========================================================================
+     Session Owner Claim, Heartbeat, Camera Start & Stop
+     ======================================================================== */
+  function isWindowVisible() {
+    return typeof document.visibilityState === 'string'
+      ? document.visibilityState === 'visible'
+      : true;
+  }
+
+  async function claimSessionOwner() {
+    if (previewMode) return false;
+    if (app.ownerToken) return true;
+    try {
+      const res = await fetch('/api/session/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ visible: isWindowVisible() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409) {
+        app.ownerConflict = true;
+        updateTelemetryUI();
+        showToast(data.error || 'Another KeyCadence tab owns this local session');
+        return false;
+      }
+      if (!res.ok || !data.ok || !data.ownerToken) {
+        showToast(data.error || 'Could not claim local studio session');
+        return false;
+      }
+      app.ownerToken = data.ownerToken;
+      app.ownerConflict = false;
+      startHeartbeatLoop();
+      connectSse();
+      updateTelemetryUI();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function invalidatePendingStartAttempt() {
+    app.startAttemptId += 1;
+  }
+
+  function shouldSendCameraStop() {
+    return Boolean(
+      app.cameraOn ||
+        app.cameraState === 'active' ||
+        app.cameraState === 'starting' ||
+        app.cameraState === 'error' ||
+        app.pendingStartInFlight
+    );
+  }
+
+  function sendVisibilityHeartbeat(visible) {
+    if (!app.ownerToken || previewMode) return;
+    if (!visible) invalidatePendingStartAttempt();
+    fetch('/api/session/heartbeat', {
+      method: 'POST',
+      headers: ownerJsonHeaders(),
+      body: JSON.stringify({ visible: Boolean(visible) }),
+    })
+      .then((res) => res.json().catch(() => null))
+      .then((data) => {
+        if (data && data.revoked && app.cameraState !== 'off') {
+          invalidatePendingStartAttempt();
+          app.cameraState = data.cameraState || 'off';
+          app.cameraOn = app.cameraState === 'active';
+          updateTelemetryUI();
+        }
+      })
+      .catch(() => {});
+  }
+
+  function startHeartbeatLoop() {
+    if (previewMode || app.heartbeatTimer) return;
+    app.heartbeatTimer = setInterval(() => {
+      if (!app.ownerToken || previewMode) return;
+      sendVisibilityHeartbeat(isWindowVisible());
+    }, 4000);
+  }
+
+  async function waitForSseReady(timeoutMs = 1500) {
+    if (app.sseConnected || !app.sseReadyPromise) return app.sseConnected;
+    await Promise.race([
+      app.sseReadyPromise,
+      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+    return app.sseConnected;
+  }
+
+  async function requestCameraStart() {
+    if (previewMode) {
+      showToast('Sample preview (offline) — camera controls are disabled');
+      return false;
+    }
+    if (
+      app.cameraBusy ||
+      app.pendingStartInFlight ||
+      app.cameraState === 'starting' ||
+      app.cameraState === 'stopping' ||
+      app.cameraState === 'active'
+    ) {
+      return false;
+    }
+    if (app.ownerConflict) {
+      showToast('Another KeyCadence tab already owns this local session');
+      return false;
+    }
+
+    const attemptId = ++app.startAttemptId;
+    app.pendingStartCount += 1;
+    app.pendingStartInFlight = true;
+    app.cameraBusy = true;
+    app.cameraState = 'starting';
+    app.cameraError = null;
+    app.calibrationSkipped = false;
+    app.baselineLockChimePlayed = false;
+    updateTelemetryUI();
+
+    try {
+      const claimed = await claimSessionOwner();
+      if (attemptId !== app.startAttemptId) return false;
+      if (!claimed) {
+        app.cameraState = 'off';
+        updateTelemetryUI();
+        return false;
+      }
+      if (!app.eventSource && typeof EventSource !== 'undefined') {
+        connectSse();
+      }
+      await waitForSseReady(1500);
+      if (attemptId !== app.startAttemptId || app.cameraState !== 'starting') {
+        return false;
+      }
+
+      const res = await fetch('/api/camera/start', {
+        method: 'POST',
+        headers: ownerJsonHeaders(),
+        body: JSON.stringify({
+          consented: true,
+          visible: isWindowVisible(),
+        }),
+      });
+      if (attemptId !== app.startAttemptId) return false;
+      const data = await res.json().catch(() => ({}));
+      if (attemptId !== app.startAttemptId) return false;
+
+      if (!res.ok || !data.ok) {
+        const errMsg = data.error || 'Could not start local camera';
+        if (data.state) {
+          applyServerSnapshot(data.state);
+        } else {
+          app.cameraState = res.status === 409 ? 'off' : 'error';
+          app.cameraError = { code: 'START_FAILED', message: errMsg };
+          updateTelemetryUI();
+        }
+        showToast(errMsg);
+        return false;
+      }
+      app.pipVisible = true;
+      app.hasLiveVideoFrame = false;
+      if (data.state) {
+        applyServerSnapshot(data.state);
+      } else {
+        app.cameraState = 'active';
+        updateTelemetryUI();
+      }
+      syncServerMirrorVisibility(true);
+      showToast('Local camera active · Pre-flight baseline lock started');
+      return true;
+    } catch (_) {
+      if (attemptId !== app.startAttemptId) return false;
+      app.cameraState = 'error';
+      app.cameraError = { code: 'NETWORK_ERROR', message: 'Local studio server unreachable' };
+      updateTelemetryUI();
+      showToast('Local studio server unreachable — staying in Keyboard-Only mode');
+      return false;
+    } finally {
+      app.pendingStartCount = Math.max(0, app.pendingStartCount - 1);
+      app.pendingStartInFlight = app.pendingStartCount > 0;
+      if (attemptId === app.startAttemptId) {
+        app.cameraBusy = false;
+        updateTelemetryUI();
+      }
+    }
+  }
+
+  async function requestCameraStop(silent = false) {
+    if (previewMode) {
+      showToast('Sample preview (offline) — camera controls are disabled');
+      return false;
+    }
+    const hadPendingStart = app.pendingStartInFlight;
+    invalidatePendingStartAttempt();
+    if (app.cameraState === 'stopping') return false;
+
+    const prevState = app.cameraState;
+    app.cameraBusy = true;
+    app.cameraState = 'stopping';
+    updateTelemetryUI();
+
+    try {
+      const res = await fetch('/api/camera/stop', {
+        method: 'POST',
+        headers: ownerJsonHeaders(),
+        body: JSON.stringify({ ownerToken: app.ownerToken }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        const errMsg = data.error || 'Camera stop failed — retry Stop or close the server to release hardware';
+        if (data.state) {
+          applyServerSnapshot(data.state);
+        } else {
+          app.cameraState = 'error';
+          app.cameraError = { code: 'STOP_FAILED', message: errMsg };
+          updateTelemetryUI();
+        }
+        showToast(errMsg);
+        return false;
+      }
+
+      app.hasLiveVideoFrame = false;
+      app.calibratingPreviewTrace = [];
+      if (dom.mirrorPipImg) {
+        dom.mirrorPipImg.removeAttribute('src');
+        dom.mirrorPipImg.hidden = true;
+      }
+      if (dom.preflightMirrorImg) {
+        dom.preflightMirrorImg.removeAttribute('src');
+        dom.preflightMirrorImg.hidden = true;
+      }
+      if (data.state) {
+        applyServerSnapshot(data.state);
+      } else {
+        app.cameraState = 'off';
+        app.cameraError = null;
+        app.framing = {
+          status: 'off',
+          ringTone: 'muted',
+          label: 'Keyboard-only mode · Camera off',
+          shortLabel: 'Camera off',
+        };
+        if (app.state === 'calibrating' || app.state === 'tension') {
+          app.state = 'calm';
+        }
+        updateTelemetryUI();
+      }
+      if (!silent && (prevState !== 'off' || hadPendingStart)) {
+        showToast('Camera stopped — hardware released');
+      }
+      return true;
+    } catch (_) {
+      app.cameraState = 'error';
+      app.cameraError = {
+        code: 'STOP_NETWORK_ERROR',
+        message: 'Could not reach local server to confirm camera stop — retry Stop or close the server',
+      };
+      updateTelemetryUI();
+      showToast('Camera stop failed — server unreachable; retry Stop or close the server');
+      return false;
+    } finally {
+      app.cameraBusy = false;
+      updateTelemetryUI();
+    }
+  }
+
+  async function triggerKeyboardExhaleFallback() {
+    if (previewMode) {
+      showToast('Sample preview (offline) — mutations disabled');
+      return;
+    }
+    app.audio.playExhaleResolve();
+    app.state = 'calm';
+    app.breathHoldSec = 0;
+    app.multiplier = Math.max(app.multiplier, 1.4);
+    app.streakWords = Math.max(app.streakWords, 6);
+    if (app.ownerToken) {
+      try {
+        await fetch('/api/session/exhale-fallback', {
+          method: 'POST',
+          headers: ownerJsonHeaders(),
+          body: '{}',
+        });
+      } catch (_) {}
+    }
+    updateTelemetryUI();
+    requestAnimationFrame(() => {
+      updateCaretPosition();
+      drawBreathHorizon();
+    });
+    showToast('Keyboard fallback triggered — aura cleared');
+  }
+
+  function purgeClientSessionBuffersAndDom() {
+    stopReplayPlayback();
+    app.liveUpperTrace = [];
+    app.calibratingPreviewTrace = [];
+    app.livePulseHistory = [];
+    app.liveBlinks = [];
+    app.liveKeystrokes = [];
+    app.activeHoldStartSec = null;
+    app.keyEvents = [];
+    app.replayModel = null;
+    app.replayRenderedModel = null;
+    app.ramHistory = [];
+    app.activeHistoryIdx = -1;
+    app.sprintCounter = 0;
+    app.drillActive = false;
+    app.drillText = '';
+    app.drillBaselineAttempt = null;
+    app.lastAttemptDelta = null;
+    app.activeRoughPhrase = null;
+    app.customText = '';
+    if (app.passageMode === 'custom') {
+      app.passageMode = 'prose';
+      syncModeTabUI();
+    }
+    app.baselineBpm = null;
+    app.pulseDelta = null;
+    app.breathRate = null;
+    app.breathHoldSec = 0;
+    app.blinkRate = null;
+    app.hasLiveVideoFrame = false;
+
+    if (dom.mirrorPipImg) {
+      dom.mirrorPipImg.removeAttribute('src');
+      dom.mirrorPipImg.hidden = true;
+    }
+    if (dom.preflightMirrorImg) {
+      dom.preflightMirrorImg.removeAttribute('src');
+      dom.preflightMirrorImg.hidden = true;
+    }
+    if (dom.mirrorPipPlaceholder) {
+      const pCtx = dom.mirrorPipPlaceholder.getContext('2d');
+      if (pCtx) pCtx.clearRect(0, 0, dom.mirrorPipPlaceholder.width, dom.mirrorPipPlaceholder.height);
+    }
+    if (dom.preflightPlaceholder) {
+      const fCtx = dom.preflightPlaceholder.getContext('2d');
+      if (fCtx) fCtx.clearRect(0, 0, dom.preflightPlaceholder.width, dom.preflightPlaceholder.height);
+    }
+    if (dom.replayCanvas) {
+      const rCtx = dom.replayCanvas.getContext('2d');
+      if (rCtx) rCtx.clearRect(0, 0, dom.replayCanvas.width, dom.replayCanvas.height);
+    }
+    if (dom.replaySvg) dom.replaySvg.innerHTML = '';
+    if (dom.replayHeroWpm) dom.replayHeroWpm.textContent = '0 WPM';
+    if (dom.replayHeroStats) {
+      dom.replayHeroStats.innerHTML =
+        '<span>100.0% accuracy</span><span class="stat-pipe" aria-hidden="true"></span><span>0 breath-holds</span><span class="stat-pipe" aria-hidden="true"></span><span>0 typos</span>';
+    }
+    if (dom.replayHeadline) dom.replayHeadline.textContent = 'Sprint Composure Replay';
+    if (dom.replaySubline) {
+      dom.replaySubline.textContent = 'Complete a sprint to view recorded typing cadence and breath alignment.';
+    }
+    if (dom.replayPhrasePreview) dom.replayPhrasePreview.textContent = '';
+    if (dom.attemptDeltaPanel) dom.attemptDeltaPanel.hidden = true;
+    if (dom.ramHistoryRail) dom.ramHistoryRail.hidden = true;
+    if (dom.ramHistoryChips) dom.ramHistoryChips.innerHTML = '';
+    if (dom.insightTiming) dom.insightTiming.textContent = 'Timing alignment appears once a sprint completes.';
+    if (dom.insightExhale) dom.insightExhale.textContent = 'Exhale recovery summary appears when local camera capture is active.';
+    if (dom.insightBlink) dom.insightBlink.textContent = 'Blink cadence summary appears when local camera capture is active.';
+    if (dom.replayScrubReadout) {
+      dom.replayScrubReadout.innerHTML =
+        '<span class="scrub-time">0.0s</span><span class="whisper-sep" aria-hidden="true">·</span><span>-- wpm</span><span class="whisper-sep" aria-hidden="true">·</span><span>-- bpm</span><span class="whisper-sep" aria-hidden="true">·</span><span>--</span>';
+    }
+    if (dom.customTextInput) dom.customTextInput.value = '';
+  }
+
+  async function clearSessionData() {
+    if (previewMode) {
+      showToast('Sample preview (offline) — clear disabled');
+      return false;
+    }
+    try {
+      const res = await fetch('/api/session/clear', {
+        method: 'POST',
+        headers: ownerJsonHeaders(),
+        body: '{}',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        showToast(data.error || 'Failed to clear server session data — retry or stop the local server');
+        return false;
+      }
+      purgeClientSessionBuffersAndDom();
+      resetFreshSprint();
+      if (data.state) applyServerSnapshot(data.state);
+      showToast('Session RAM & browser buffers cleared (downloaded JSON files remain on disk)');
+      return true;
+    } catch (_) {
+      showToast('Failed to clear session data — local server unreachable');
+      return false;
+    }
+  }
+
+  async function exportSessionJson() {
+    if (previewMode) {
+      showToast('Sample preview (offline) — export disabled');
+      return false;
+    }
+    try {
+      const res = await fetch('/api/session/export', { headers: ownerHeaders() });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        showToast(data.error || `Export failed (HTTP ${res.status})`);
+        return false;
+      }
+      const payload = await res.json();
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: 'application/json',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'keycadence-session-summary.json';
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('Exported local session JSON (zero video frames, zero typed text)');
+      return true;
+    } catch (_) {
+      showToast('Export failed — local studio server unreachable');
+      return false;
+    }
+  }
+
+  /* ========================================================================
+     Live Keyboard Typing Interaction (WCAG Non-Trapping + Code Auto-Indent)
+     ======================================================================== */
+  function isInteractiveControlFocused() {
+    const active = document.activeElement;
+    if (!active || active === document.body || active === dom.typingRunway) return false;
+    const tag = active.tagName;
+    return tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+  }
+
+  function advanceAutoIndentAfterNewline(text) {
+    while (app.cursor < text.length && text[app.cursor] === ' ') {
+      app.autoIndentSet.add(app.cursor);
+      app.cursor += 1;
+    }
+  }
+
+  function handleTypingKey(e) {
+    // One-click camera stop switch (Esc) works even when Consent dialog is open or Start POST is in flight
+    if (e.key === 'Escape') {
+      if (dom.customPasteDialog && dom.customPasteDialog.open) {
+        dom.customPasteDialog.close();
+        return;
+      }
+      const mustStop = shouldSendCameraStop();
+      invalidatePendingStartAttempt();
+      if (dom.consentDialog && dom.consentDialog.open) {
+        dom.consentDialog.close();
+      }
+      if (!previewMode && mustStop) {
+        requestCameraStop();
+      }
+      return;
+    }
+
+    if ((dom.consentDialog && dom.consentDialog.open) || (dom.customPasteDialog && dom.customPasteDialog.open)) {
+      return;
+    }
+
+    // Shift+Space explicit keyboard fallback during Tension
+    if (e.shiftKey && e.code === 'Space' && app.state === 'tension') {
+      e.preventDefault();
+      triggerKeyboardExhaleFallback();
+      return;
+    }
+
+    if (app.state === 'replay') {
+      // Space toggles Replay Play / Pause when not focused on a button
+      if (e.code === 'Space' && !isInteractiveControlFocused()) {
+        e.preventDefault();
+        toggleReplayPlayback();
+        return;
+      }
+      if (
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') &&
+        !isInteractiveControlFocused()
+      ) {
+        e.preventDefault();
+        stopReplayPlayback();
+        const model = getActiveReplayModel();
+        const dur = Math.max(1, model.durationSec);
+        const step = e.shiftKey ? 5.0 : 1.0;
+        if (e.key === 'ArrowLeft') app.scrubTimeSec = +Math.max(0, app.scrubTimeSec - step).toFixed(1);
+        else if (e.key === 'ArrowRight') app.scrubTimeSec = +Math.min(dur, app.scrubTimeSec + step).toFixed(1);
+        else if (e.key === 'Home') app.scrubTimeSec = 0;
+        else if (e.key === 'End') app.scrubTimeSec = +dur.toFixed(1);
+        updateReplayScrubberPosition(model);
+      }
+      return;
+    }
+
+    // NEVER intercept native Tab / Shift+Tab keyboard focus traversal (WCAG 2.1.2 No Keyboard Trap).
+    // Natural DOM tab order places Next Passage right after the runway so Tab -> Enter rotates cleanly!
+    if (e.key === 'Tab') {
+      return;
+    }
+
+    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'r' || e.key === 'R')) {
+      e.preventDefault();
+      resetFreshSprint();
+      showToast('Fresh sprint ready');
+      return;
+    }
+
+    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'n' || e.key === 'N')) {
+      e.preventDefault();
+      advanceToNextPassage();
+      return;
+    }
+
+    if (isInteractiveControlFocused()) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+    const text = getActiveText();
+    const expected = text[app.cursor];
+
+    // In multiline Code mode, pressing Enter at a newline advances naturally & skips leading indent spaces
+    if (e.key === 'Enter' && expected === '\n') {
+      e.preventDefault();
+      recordCharacterInput('\n', true);
+      return;
+    }
+
+    if (e.key === 'Enter' && app.liveTypedCount >= 20) {
+      e.preventDefault();
+      finishLiveSprint();
+      return;
+    }
+
+    if (e.key === 'Backspace') {
+      e.preventDefault();
+      if (app.cursor > 0) {
+        app.cursor -= 1;
+        while (app.cursor > 0 && app.autoIndentSet.has(app.cursor)) {
+          app.autoIndentSet.delete(app.cursor);
+          app.cursor -= 1;
+        }
+        app.wrongSet.delete(app.cursor);
+        renderRunway();
+      }
+      return;
+    }
+
+    if (e.key.length === 1) {
+      e.preventDefault();
+      // Also allow Space to comfortably advance across newline in code snippets if desired
+      if (expected === '\n' && e.key === ' ') {
+        recordCharacterInput('\n', true);
+        return;
+      }
+      recordCharacterInput(e.key, false);
+    }
+  }
+
+  function recordCharacterInput(typedChar, isNewlineAccept) {
+    if (app.sprintCompleting) return;
+    const text = getActiveText();
+    const expected = text[app.cursor];
+    if (expected === undefined) return;
+
+    const nowPerf = performance.now();
+    const isSprintStart = !app.sprintStartMs;
+    if (isSprintStart) {
+      app.sprintStartMs = nowPerf;
+      // Typing immediately auto-folds Pre-Flight strip into the compact corner ring
+      if (app.cameraOn && app.state === 'calibrating' && !app.calibrationSkipped) {
+        app.calibrationSkipped = true;
+      }
+    }
+
+    const elapsedSec = Math.max(0, (nowPerf - app.sprintStartMs) / 1000);
+    const sessionT =
+      app.sessionClockOriginMs !== null
+        ? Math.max(0, (nowPerf - app.sessionClockOriginMs) / 1000)
+        : app.liveUpperTrace.length > 0
+          ? app.liveUpperTrace[app.liveUpperTrace.length - 1].t
+          : elapsedSec;
+
+    const isWrong = isNewlineAccept ? false : typedChar !== expected;
+    const charIndex = app.cursor;
+
+    if (isWrong) {
+      app.wrongSet.add(charIndex);
+      app.liveErrors += 1;
+      app.audio.playTypo();
+      app.keyEvents.push({ t: +sessionT.toFixed(2), wrong: true });
+    } else {
+      app.audio.playKeyHit(charIndex);
+      if (expected === ' ' || expected === '\n') {
+        app.streakWords += 1;
+        app.multiplier = Math.min(2.4, +(1.0 + app.streakWords * 0.05).toFixed(1));
+      }
+      app.keyEvents.push({ t: +sessionT.toFixed(2), wrong: false });
+    }
+
+    app.cursor += 1;
+    if (expected === '\n') {
+      advanceAutoIndentAfterNewline(text);
+    }
+    app.liveTypedCount += 1;
+
+    app.sprintKeyTimeline.push({ t: +elapsedSec.toFixed(2), cursor: charIndex, wrong: isWrong });
+
+    const elapsedMin = Math.max(0.05, elapsedSec / 60);
+    if (app.liveTypedCount >= 3) {
+      const instantWpm = app.liveTypedCount / 5 / elapsedMin;
+      app.wpm = app.wpm === 0 ? instantWpm : Math.max(20, Math.min(180, app.wpm * 0.65 + instantWpm * 0.35));
+    }
+    const totalChecked = Math.max(1, app.liveTypedCount);
+    app.acc = Math.max(0, ((totalChecked - app.wrongSet.size) / totalChecked) * 100);
+
+    if (app.wpm > 0) {
+      app.sprintWpmSamples.push({ t: +elapsedSec.toFixed(2), wpm: Math.round(app.wpm) });
+    }
+    if (isWrong) {
+      app.sprintTypos.push({
+        t: +elapsedSec.toFixed(2),
+        wpm: app.wpm > 0 ? Math.round(app.wpm) : null,
+        cursor: charIndex,
+      });
+    }
+
+    if (app.keyEvents.length > 200) app.keyEvents.shift();
+
+    // Sync passive timing metrics to local server (ZERO raw typed text transmitted or stored)
+    if (!previewMode && app.ownerToken) {
+      const markStart = !app.sprintFirstKeySent;
+      app.sprintFirstKeySent = true;
+      fetch('/api/session/keystroke', {
+        method: 'POST',
+        headers: ownerJsonHeaders(),
+        body: JSON.stringify({
+          wpm: app.wpm > 0 ? app.wpm : null,
+          isWrong,
+          cursor: app.cursor,
+          acc: +app.acc.toFixed(1),
+          sprintStart: markStart,
+          mode: getApiPassageMode(),
+        }),
+      }).catch(() => {});
+    }
+
+    // Extend passage seamlessly in 45s/60s timed sprint modes
+    maybeExtendTimedPassage();
+
+    const limitSec = getTimedLimitSec();
+    if ((limitSec && elapsedSec >= limitSec) || (!limitSec && app.cursor >= getActiveText().length)) {
+      renderRunway();
+      updateTelemetryUI();
+      finishLiveSprint();
+      return;
+    }
+
+    renderRunway();
+    updateTelemetryUI();
+  }
+
+  /* ========================================================================
+     Canvas 1: Borderless Breath & Cadence Horizon (Theme-Aware C1 Smooth)
+     ======================================================================== */
+  function prepCanvas(canvas) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(280, Math.round(rect.width));
+    const h = Math.max(84, Math.round(rect.height));
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, w, h };
+  }
+
+  function strokeSmoothCurve(ctx, pts) {
+    if (pts.length < 2) return;
+    const hasQuad = typeof ctx.quadraticCurveTo === 'function';
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    if (hasQuad) {
+      for (let i = 1; i < pts.length - 1; i++) {
+        const xc = (pts[i].x + pts[i + 1].x) * 0.5;
+        const yc = (pts[i].y + pts[i + 1].y) * 0.5;
+        ctx.quadraticCurveTo(pts[i].x, pts[i].y, xc, yc);
+      }
+    } else {
+      for (let i = 1; i < pts.length - 1; i++) {
+        ctx.lineTo(pts[i].x, pts[i].y);
+      }
+    }
+    const last = pts[pts.length - 1];
+    ctx.lineTo(last.x, last.y);
+    ctx.stroke();
+  }
+
+  function drawCalibratingPreviewTrace(ctx, trace, padL, liveX, midY, amp, pal) {
+    const valid = trace.filter((p) => p && typeof p.value === 'number' && Number.isFinite(p.value));
+    if (valid.length < 2) return false;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (const p of valid) {
+      if (p.value < minV) minV = p.value;
+      if (p.value > maxV) maxV = p.value;
+    }
+    const span = Math.max(0.25, maxV - minV);
+    const midV = (maxV + minV) * 0.5;
+    const t0 = valid[0].t;
+    const tSpan = Math.max(0.5, valid[valid.length - 1].t - t0);
+    const pts = valid.map((p) => ({
+      x: padL + ((p.t - t0) / tSpan) * (liveX - padL),
+      y: midY - (((p.value - midV) / (span * 0.5)) * 0.72) * amp,
+    }));
+
+    ctx.save();
+    ctx.strokeStyle = pal.ash;
+    ctx.globalAlpha = 0.52;
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([3, 5]);
+    strokeSmoothCurve(ctx, pts);
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 0.85;
+    ctx.font = '400 10.5px "Cascadia Mono", Consolas, monospace';
+    ctx.fillStyle = pal.ash;
+    ctx.fillText('Warm-up motion preview (calibrating)', padL + 2, 14);
+    ctx.restore();
+    return true;
+  }
+
+  function drawBreathHorizon() {
+    if (app.state === 'replay' || !dom.breathCanvas) return;
+    const { ctx, w, h } = prepCanvas(dom.breathCanvas);
+    const pal = getThemePalette(app.theme);
+    ctx.clearRect(0, 0, w, h);
+
+    const padL = 4;
+    const padR = 4;
+    const plotW = w - padL - padR;
+    const baseY = h - 18;
+    const midY = h * 0.48;
+    const amp = h * 0.24;
+    const phase = isStaticCapture ? 1.85 : app.animPhase;
+
+    // Quiet baseline hairline across bottom of horizon
+    ctx.save();
+    ctx.strokeStyle = pal.hairline;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padL, baseY);
+    ctx.lineTo(w - padR, baseY);
+    ctx.stroke();
+    ctx.restore();
+
+    // Honest Off / Calibrating / Error / Starting / Stopping states — NEVER fabricate live physiology
+    if (!app.cameraOn || app.state === 'calibrating') {
+      ctx.save();
+      if (app.cameraOn && app.state === 'calibrating') {
+        const drewWarmup =
+          !previewMode &&
+          Array.isArray(app.calibratingPreviewTrace) &&
+          app.calibratingPreviewTrace.length >= 2 &&
+          drawCalibratingPreviewTrace(ctx, app.calibratingPreviewTrace, padL, w - padR - 24, midY, amp, pal);
+
+        if (!drewWarmup) {
+          const pulseFrac = Math.min(
+            1,
+            app.calibration.pulseWarmupElapsedSec / Math.max(1, app.calibration.pulseWarmupTargetSec)
+          );
+          const breathFrac = Math.min(
+            1,
+            app.calibration.breathWarmupElapsedSec / Math.max(1, app.calibration.breathWarmupTargetSec)
+          );
+          const headX = padL + plotW * (0.14 + breathFrac * 0.72);
+
+          ctx.strokeStyle = pal.ash;
+          ctx.globalAlpha = 0.55;
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([4, 5]);
+          ctx.beginPath();
+          for (let i = 0; i <= 90; i++) {
+            const f = i / 90;
+            const x = padL + (headX - padL) * f;
+            const y = midY + Math.sin(f * 9 - phase) * 2.0;
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.globalAlpha = 1;
+
+          ctx.fillStyle = pal.calm;
+          ctx.beginPath();
+          ctx.arc(headX, midY, 3, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.font = '400 10.5px "Cascadia Mono", Consolas, monospace';
+          ctx.fillStyle = pal.ash;
+          ctx.fillText(
+            `Warm-up calibrating · Pulse ${Math.round(pulseFrac * 100)}% · Breath ${Math.round(breathFrac * 100)}%`,
+            padL + 2,
+            14
+          );
+        }
+      } else if (app.cameraState === 'error') {
+        ctx.strokeStyle = pal.error;
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(padL, midY);
+        ctx.lineTo(w - padR, midY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const errMsg =
+          app.cameraError && app.cameraError.message ? app.cameraError.message : 'hardware release unconfirmed';
+        ctx.font = '600 11px "SF Pro Text", "Segoe UI", system-ui, sans-serif';
+        ctx.fillStyle = pal.error;
+        ctx.fillText(`Camera error · ${errMsg}`, padL + 2, midY - 12);
+        ctx.font = '400 10.5px "SF Pro Text", "Segoe UI", system-ui, sans-serif';
+        ctx.fillStyle = pal.ash;
+        ctx.fillText('Click Retry Stop (Esc) or close the local server to release hardware', padL + 2, midY + 16);
+      } else if (app.cameraState === 'starting') {
+        ctx.strokeStyle = pal.hold;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([4, 5]);
+        ctx.beginPath();
+        ctx.moveTo(padL, midY);
+        ctx.lineTo(w - padR, midY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.font = '400 11px "SF Pro Text", "Segoe UI", system-ui, sans-serif';
+        ctx.fillStyle = pal.ash;
+        ctx.fillText('Starting local camera · waiting for worker confirmation…', padL + 2, midY - 12);
+      } else if (app.cameraState === 'stopping') {
+        ctx.strokeStyle = pal.hold;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([4, 5]);
+        ctx.beginPath();
+        ctx.moveTo(padL, midY);
+        ctx.lineTo(w - padR, midY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.font = '400 11px "SF Pro Text", "Segoe UI", system-ui, sans-serif';
+        ctx.fillStyle = pal.ash;
+        ctx.fillText('Stopping camera · waiting for confirmed hardware release…', padL + 2, midY - 12);
+      } else {
+        // Keyboard-only confirmed off: show real keystroke rhythm ticks honestly along baseline (zero fake breath!)
+        if (app.keyEvents.length > 0) {
+          const latestT = app.keyEvents[app.keyEvents.length - 1].t;
+          const startT = Math.max(0, latestT - 12);
+          const span = Math.max(4, latestT - startT);
+          for (const ev of app.keyEvents) {
+            if (ev.t < startT) continue;
+            const x = padL + ((ev.t - startT) / span) * (plotW - 12);
+            if (ev.wrong) {
+              ctx.strokeStyle = pal.error;
+              ctx.lineWidth = 1.5;
+              ctx.beginPath();
+              ctx.moveTo(x, baseY);
+              ctx.lineTo(x, baseY - 22);
+              ctx.stroke();
+              ctx.fillStyle = pal.error;
+              ctx.beginPath();
+              ctx.arc(x, baseY - 24, 2.8, 0, Math.PI * 2);
+              ctx.fill();
+            } else {
+              ctx.strokeStyle = pal.tick;
+              ctx.lineWidth = 1.2;
+              ctx.beginPath();
+              ctx.moveTo(x, baseY);
+              ctx.lineTo(x, baseY - 11);
+              ctx.stroke();
+            }
+          }
+        }
+        ctx.font = '400 11px "SF Pro Text", "Segoe UI", system-ui, sans-serif';
+        ctx.fillStyle = pal.ash;
+        ctx.fillText('Camera off · enable camera anytime for live chest breath & pulse cadence', padL + 2, midY - 10);
+      }
+      ctx.restore();
+      return;
+    }
+
+    const isTension = app.state === 'tension';
+    const liveX = padL + plotW * (isTension ? 0.84 : 0.94);
+
+    // LIVE MODE (!previewMode): 100% authentic SDK upperTrace + real live overlays
+    if (!previewMode) {
+      const trace = app.liveUpperTrace;
+      if (!app.calibration.breathStable || !Array.isArray(trace) || trace.length < 2) {
+        const drewWarmup =
+          Array.isArray(app.calibratingPreviewTrace) &&
+          app.calibratingPreviewTrace.length >= 2 &&
+          drawCalibratingPreviewTrace(ctx, app.calibratingPreviewTrace, padL, liveX, midY, amp, pal);
+        if (!drewWarmup) {
+          ctx.save();
+          ctx.strokeStyle = pal.hairline;
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([4, 5]);
+          ctx.beginPath();
+          ctx.moveTo(padL, midY);
+          ctx.lineTo(w - padR, midY);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.font = '400 11px "SF Pro Text", "Segoe UI", system-ui, sans-serif';
+          ctx.fillStyle = pal.ash;
+          ctx.fillText('Pulse locked · waiting for stable chest breath trace', padL + 2, midY - 12);
+          ctx.restore();
+        }
+        return;
+      }
+
+      const winEndT = trace[trace.length - 1].t;
+      const traceSpan = Math.max(0.5, winEndT - trace[0].t);
+      const winSpanSec = Math.max(8, Math.min(15, Math.max(traceSpan, app.breathHoldSec + 2)));
+      const winStartT = winEndT - winSpanSec;
+      const xOfLive = (t) => padL + ((t - winStartT) / winSpanSec) * (liveX - padL);
+
+      const holdStartT = isTension
+        ? app.activeHoldStartSec !== null
+          ? app.activeHoldStartSec
+          : winEndT - app.breathHoldSec
+        : null;
+      const holdStartX =
+        holdStartT !== null ? Math.max(padL, Math.min(liveX - 16, xOfLive(holdStartT))) : liveX;
+
+      if (isTension) {
+        ctx.save();
+        const grad = ctx.createLinearGradient(holdStartX, 20, holdStartX, baseY);
+        grad.addColorStop(0, pal.holdBand);
+        grad.addColorStop(1, 'rgba(188, 146, 76, 0.02)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(holdStartX, 20, Math.max(0, liveX - holdStartX), baseY - 20);
+        ctx.font = '500 10.5px "SF Pro Text", "Segoe UI", system-ui, sans-serif';
+        ctx.fillStyle = pal.holdText;
+        ctx.fillText(
+          `Breath hold · ${app.breathHoldSec.toFixed(1)}s`,
+          Math.max(padL, Math.min(liveX - 110, holdStartX + 4)),
+          14
+        );
+        ctx.restore();
+      }
+
+      let minV = Infinity;
+      let maxV = -Infinity;
+      let validCount = 0;
+      for (const p of trace) {
+        if (!p || p.gap === true || typeof p.value !== 'number' || !Number.isFinite(p.value)) continue;
+        validCount += 1;
+        if (p.value < minV) minV = p.value;
+        if (p.value > maxV) maxV = p.value;
+      }
+      if (validCount < 2) return;
+      const span = Math.max(0.25, maxV - minV);
+      const midV = (maxV + minV) * 0.5;
+
+      // Split contiguous valid trace segments (never bridge breaks or >1.5s gaps)
+      const segments = [];
+      let curSeg = [];
+      for (const p of trace) {
+        if (!p || p.t < winStartT - 0.1) continue;
+        if (p.gap === true || typeof p.value !== 'number' || !Number.isFinite(p.value)) {
+          if (curSeg.length >= 2) segments.push(curSeg);
+          curSeg = [];
+          continue;
+        }
+        if (curSeg.length > 0 && p.t - curSeg[curSeg.length - 1].t > 1.5) {
+          if (curSeg.length >= 2) segments.push(curSeg);
+          curSeg = [];
+        }
+        const x = Math.max(padL, Math.min(liveX, xOfLive(p.t)));
+        const yNorm = ((p.value - midV) / (span * 0.5)) * 0.84;
+        const inHold = Boolean(isTension && holdStartT !== null && p.t >= holdStartT);
+        curSeg.push({ t: p.t, x, y: midY - yNorm * amp, inHold });
+      }
+      if (curSeg.length >= 2) segments.push(curSeg);
+      if (!segments.length) return;
+
+      // Subtle dashed pulse-delta tension veil
+      const pulsePts = app.livePulseHistory.filter(
+        (p) => p && typeof p.t === 'number' && p.t >= winStartT && p.t <= winEndT + 0.5
+      );
+      const validPulse = pulsePts.filter((p) => !p.gap && typeof p.delta === 'number' && Number.isFinite(p.delta));
+      if (validPulse.length >= 1) {
+        const yPulseH = (d) => {
+          const clamped = Math.max(-2, Math.min(14, d));
+          return baseY - 12 - ((clamped + 2) / 16) * (amp * 1.9);
+        };
+        ctx.save();
+        ctx.strokeStyle = pal.pulseVeil;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([4, 4]);
+        let prev = null;
+        for (const p of pulsePts) {
+          if (p.gap || typeof p.delta !== 'number' || !Number.isFinite(p.delta)) {
+            prev = null;
+            continue;
+          }
+          if (prev && p.t - prev.t <= 6.0) {
+            ctx.beginPath();
+            ctx.moveTo(Math.max(padL, Math.min(liveX, xOfLive(prev.t))), yPulseH(prev.delta));
+            ctx.lineTo(Math.max(padL, Math.min(liveX, xOfLive(p.t))), yPulseH(p.delta));
+            ctx.stroke();
+          }
+          prev = p;
+        }
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+
+      // Draw fine vertical keystroke rhythm ticks + crimson typo pin along baseline
+      const activeKeyEvents = app.keyEvents.length > 0 ? app.keyEvents : app.liveKeystrokes;
+      if (activeKeyEvents.length > 0) {
+        ctx.save();
+        for (const ev of activeKeyEvents) {
+          if (!ev || typeof ev.t !== 'number' || ev.t < winStartT || ev.t > winEndT + 0.3) continue;
+          const x = Math.max(padL + 2, Math.min(liveX, xOfLive(ev.t)));
+          if (ev.wrong) {
+            ctx.strokeStyle = pal.error;
+            ctx.lineWidth = 1.75;
+            ctx.beginPath();
+            ctx.moveTo(x, baseY);
+            ctx.lineTo(x, baseY - 24);
+            ctx.stroke();
+            ctx.fillStyle = pal.error;
+            ctx.beginPath();
+            ctx.arc(x, baseY - 26, 3.0, 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            const inHoldTick = Boolean(isTension && holdStartT !== null && ev.t >= holdStartT);
+            ctx.strokeStyle = inHoldTick ? pal.tickHold : pal.tick;
+            ctx.lineWidth = 1.15;
+            const tickH = 8 + ((Math.round(ev.t * 10) % 3) * 3);
+            ctx.beginPath();
+            ctx.moveTo(x, baseY);
+            ctx.lineTo(x, baseY - tickH);
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+      }
+
+      // Smooth C1 breath wave (olive -> ochre on hold)
+      ctx.save();
+      ctx.lineWidth = 2.0;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (const seg of segments) {
+        const calmPart = seg.filter((p) => !p.inHold);
+        const holdPart = seg.filter((p) => p.inHold);
+        if (calmPart.length >= 2) {
+          ctx.strokeStyle = pal.calm;
+          strokeSmoothCurve(ctx, calmPart);
+        }
+        if (holdPart.length >= 2) {
+          const bridged = calmPart.length ? [calmPart[calmPart.length - 1], ...holdPart] : holdPart;
+          ctx.strokeStyle = pal.hold;
+          strokeSmoothCurve(ctx, bridged);
+        }
+      }
+      ctx.restore();
+
+      // Hollow circle blink dots beneath baseline rail
+      if (app.liveBlinks.length > 0) {
+        ctx.save();
+        ctx.strokeStyle = pal.blink;
+        ctx.lineWidth = 1.25;
+        for (const bt of app.liveBlinks) {
+          if (typeof bt !== 'number' || bt < winStartT || bt > winEndT + 0.3) continue;
+          const bx = Math.max(padL + 3, Math.min(liveX, xOfLive(bt)));
+          ctx.beginPath();
+          ctx.arc(bx, baseY + 9, 2.6, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Live playhead dot + 'now' whisper
+      const lastSeg = segments[segments.length - 1];
+      const head = lastSeg[lastSeg.length - 1];
+      ctx.save();
+      ctx.fillStyle = isTension ? pal.holdBand : pal.calmSoft;
+      ctx.beginPath();
+      ctx.arc(head.x, head.y, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = isTension ? pal.hold : pal.calm;
+      ctx.beginPath();
+      ctx.arc(head.x, head.y, 3.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.font = '400 10.5px "Cascadia Mono", Consolas, monospace';
+      ctx.fillStyle = pal.ash;
+      ctx.fillText('now', Math.min(w - 28, head.x + 11), head.y + 3.5);
+      ctx.restore();
+      return;
+    }
+
+    // OFFLINE PREVIEW ONLY (?preview=tension) — synthetic calm-to-hold demonstration
+    const holdStartX = padL + plotW * 0.56;
+    const pts = [];
+    const steps = 160;
+    for (let i = 0; i <= steps; i++) {
+      const frac = i / steps;
+      const x = padL + (liveX - padL) * frac;
+      let yNorm = Math.sin(frac * Math.PI * 4.15 - 0.25) * 0.85;
+      let holdWeight = 0;
+      if (isTension && x > holdStartX - 36) {
+        holdWeight = Math.min(1, Math.max(0, (x - (holdStartX - 36)) / 54));
+        holdWeight = holdWeight * holdWeight * (3 - 2 * holdWeight);
+        yNorm = yNorm * (1 - holdWeight) + 0.44 * holdWeight;
+      }
+      pts.push({ x, y: midY - yNorm * amp, inHold: x >= holdStartX - 8 });
+    }
+
+    if (isTension) {
+      ctx.save();
+      const grad = ctx.createLinearGradient(holdStartX, midY - amp * 0.5, holdStartX, baseY);
+      grad.addColorStop(0, pal.holdBand);
+      grad.addColorStop(1, 'rgba(188, 146, 76, 0.02)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(holdStartX, midY - amp * 0.44, liveX - holdStartX, baseY - (midY - amp * 0.44));
+      ctx.font = '500 10.5px "SF Pro Text", "Segoe UI", system-ui, sans-serif';
+      ctx.fillStyle = pal.holdText;
+      ctx.fillText(`Breath hold · ${app.breathHoldSec.toFixed(1)}s`, holdStartX + 4, 14);
+      ctx.restore();
+    }
+
+    // Subtle dashed pulse-delta tension veil
+    ctx.save();
+    ctx.strokeStyle = pal.pulseVeil;
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(padL, midY + 14);
+    if (typeof ctx.quadraticCurveTo === 'function') {
+      ctx.quadraticCurveTo(holdStartX, midY + 8, liveX, midY - amp * 0.42);
+    } else {
+      ctx.lineTo(holdStartX, midY + 8);
+      ctx.lineTo(liveX, midY - amp * 0.42);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // Keystroke rhythm ticks + single crimson typo pin
+    ctx.save();
+    for (let i = 1; i <= 38; i++) {
+      const tx = padL + ((liveX - padL) * i) / 39;
+      if (i === 34) {
+        ctx.strokeStyle = pal.error;
+        ctx.lineWidth = 1.75;
+        ctx.beginPath();
+        ctx.moveTo(tx, baseY);
+        ctx.lineTo(tx, baseY - 22);
+        ctx.stroke();
+        ctx.fillStyle = pal.error;
+        ctx.beginPath();
+        ctx.arc(tx, baseY - 24, 3.0, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = tx >= holdStartX ? pal.tickHold : pal.tick;
+        ctx.lineWidth = 1.1;
+        const hTick = 9 + ((i * 7) % 6);
+        ctx.beginPath();
+        ctx.moveTo(tx, baseY);
+        ctx.lineTo(tx, baseY - hTick);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    // Calm olive wave + hold ochre plateau
+    const calmPts = pts.filter((p) => !p.inHold);
+    const holdPts = pts.filter((p) => p.inHold);
+    ctx.save();
+    ctx.lineWidth = 2.0;
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = pal.calm;
+    strokeSmoothCurve(ctx, calmPts);
+    if (holdPts.length >= 2) {
+      ctx.strokeStyle = pal.hold;
+      strokeSmoothCurve(ctx, calmPts.length ? [calmPts[calmPts.length - 1], ...holdPts] : holdPts);
+    }
+    ctx.restore();
+
+    // Hollow circle blink marks below baseline
+    ctx.save();
+    ctx.strokeStyle = pal.blink;
+    ctx.lineWidth = 1.25;
+    [0.12, 0.28, 0.44, 0.59].forEach((bf) => {
+      const bx = padL + (liveX - padL) * bf;
+      ctx.beginPath();
+      ctx.arc(bx, baseY + 9, 2.5, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+    ctx.restore();
+
+    // Live head dot + 'now'
+    const last = pts[pts.length - 1];
+    ctx.save();
+    ctx.fillStyle = pal.holdBand;
+    ctx.beginPath();
+    ctx.arc(last.x, last.y, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = pal.hold;
+    ctx.beginPath();
+    ctx.arc(last.x, last.y, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = '400 10.5px "Cascadia Mono", Consolas, monospace';
+    ctx.fillStyle = pal.ash;
+    ctx.fillText('now', last.x + 11, last.y + 3.5);
+    ctx.restore();
+  }
+
+  /* ========================================================================
+     Interactive Replay Cinema (3-Lane Synced SVG + Playhead + Drill + RAM Rail)
+     ======================================================================== */
+  function getActiveReplayModel() {
+    if (previewMode === 'replay') {
+      if (!app.replayModel || !app.replayModel.isPreview) {
+        app.replayModel = buildPreviewReplayModel();
+        app.scrubTimeSec = app.replayModel.initialScrubTimeSec;
+      }
+      return app.replayModel;
+    }
+    if (!app.replayModel) {
+      app.replayModel = buildReplayModel(null, {
+        mode: getApiPassageMode(),
+        langLabel: app.activePassageLang,
+        passageText: getActiveText(),
+        keyTimeline: [...app.sprintKeyTimeline],
+        durationSec: app.sprintStartMs ? (performance.now() - app.sprintStartMs) / 1000 : 0,
+        finalWpm: Math.round(app.wpm),
+        finalAcc: +app.acc.toFixed(1),
+        wpmSamples: [...app.sprintWpmSamples],
+        typos: [...app.sprintTypos],
+        cameraUsed: app.cameraOn,
+      });
+      app.scrubTimeSec = app.replayModel.initialScrubTimeSec;
+    }
+    return app.replayModel;
+  }
+
+  function renderReplayHeaderAndInsights(model) {
+    if (!model) return;
+    if (dom.replayEyebrow) {
+      const numPart = model.sprintNumber ? `SPRINT #${model.sprintNumber} REPLAY` : 'SPRINT REPLAY';
+      const langPart = (model.langLabel || model.modeLabel || 'PROSE').toUpperCase();
+      const durPart = `${model.actualDurationSec.toFixed(1)}S`;
+      const sourcePart = model.isPreview
+        ? 'SAMPLE PREVIEW (OFFLINE)'
+        : model.cameraUsed
+          ? model.fps
+            ? `LIVE LOCAL CAPTURE · ${model.fps} FPS`
+            : 'LIVE LOCAL CAPTURE'
+          : 'KEYBOARD-ONLY';
+      dom.replayEyebrow.textContent = `${numPart} · ${langPart} · ${durPart} ${sourcePart}`;
+    }
+
+    if (dom.replayHeroWpm) {
+      dom.replayHeroWpm.textContent = `${model.finalWpm} WPM`;
+    }
+    if (dom.replayHeroStats) {
+      const holdsCount = Array.isArray(model.holdZones) ? model.holdZones.length : 0;
+      const typosCount = Array.isArray(model.typos) ? model.typos.length : 0;
+      const parts = [
+        `<span>${model.finalAcc.toFixed(1)}% acc</span>`,
+        `<span>${typosCount} ${typosCount === 1 ? 'typo' : 'typos'}</span>`,
+      ];
+      if (model.cameraUsed && model.peakPulseDeltaBpm !== null) {
+        parts.push(`<span class="is-amber">Pulse Δ ${formatSignedBpm(model.peakPulseDeltaBpm)} bpm</span>`);
+      }
+      if (model.cameraUsed) {
+        const holdSummary =
+          holdsCount > 0
+            ? `${holdsCount} ${holdsCount === 1 ? 'hold' : 'holds'} (${model.holdZones[0].durationSec.toFixed(1)}s)`
+            : '0 breath-holds';
+        parts.push(`<span class="${holdsCount > 0 ? 'is-amber' : 'is-calm'}">${holdSummary}</span>`);
+      } else {
+        parts.push('<span>0 breath-holds</span>');
+      }
+      if (model.cameraUsed && model.timingSequence && model.timingSequence.primaryExhaleSec !== null) {
+        parts.push(`<span class="is-calm">Exhale reset ${model.timingSequence.primaryExhaleSec.toFixed(1)}s</span>`);
+      }
+      dom.replayHeroStats.innerHTML = parts.join('<span class="stat-pipe" aria-hidden="true"></span>');
+    }
+
+    if (dom.replayHeadline) dom.replayHeadline.innerHTML = model.headlineHtml;
+    if (dom.replaySubline) {
+      dom.replaySubline.innerHTML =
+        app.cameraState === 'error'
+          ? model.sublineHtml.replace(/Camera off/gi, 'Camera error (teardown unconfirmed)')
+          : app.cameraState === 'stopping'
+            ? model.sublineHtml.replace(/Camera off/gi, 'Stopping camera (waiting for release)')
+            : app.cameraState === 'starting'
+              ? model.sublineHtml.replace(/Camera off/gi, 'Starting camera (waiting for worker)')
+              : app.cameraState === 'active'
+                ? model.sublineHtml.replace(/Camera off/gi, 'Camera active')
+                : model.sublineHtml;
+    }
+    if (dom.insightTiming) dom.insightTiming.innerHTML = model.insights.timingHtml;
+    if (dom.insightExhale) {
+      dom.insightExhale.innerHTML =
+        app.cameraState === 'error'
+          ? model.insights.exhaleHtml.replace(/Camera was off/gi, 'Camera teardown is unconfirmed')
+          : app.cameraState === 'stopping'
+            ? model.insights.exhaleHtml.replace(/Camera was off/gi, 'Camera release is still pending')
+            : app.cameraState === 'starting'
+              ? model.insights.exhaleHtml.replace(/Camera was off/gi, 'Camera startup is in progress')
+              : app.cameraState === 'active'
+                ? model.insights.exhaleHtml.replace(/Camera was off/gi, 'Camera capture was not linked')
+                : model.insights.exhaleHtml;
+    }
+    if (dom.insightBlink) dom.insightBlink.innerHTML = model.insights.blinkHtml;
+  }
+
+  function renderDrillAndDeltaSection(model) {
+    if (!model) return;
+    const rough = extractRoughPhrase(model.passageText, model.typos, model.holdZones, model.keyTimeline);
+    app.activeRoughPhrase = rough;
+
+    if (dom.drillKicker && dom.drillPhraseQuote && dom.drillPhraseBtn) {
+      if (rough && !model.isPreview) {
+        const roughLabel = rough.isCode
+          ? 'ROUGH CODE LINE'
+          : `${rough.wordCount}-WORD ROUGH WINDOW`;
+        dom.drillKicker.textContent = `FOCUSED COMPOSURE DRILL · ${roughLabel}`;
+        dom.drillPhraseQuote.textContent = rough.text;
+        dom.drillPhraseBtn.hidden = false;
+        if (dom.replayNewSprintBtn) {
+          dom.replayNewSprintBtn.className = 'btn-secondary-studio';
+        }
+      } else if (rough && model.isPreview) {
+        const roughLabel = rough.isCode
+          ? 'ROUGH CODE LINE'
+          : `${rough.wordCount}-WORD ROUGH WINDOW`;
+        dom.drillKicker.textContent = `FOCUSED COMPOSURE DRILL · ${roughLabel}`;
+        dom.drillPhraseQuote.textContent = rough.text;
+        dom.drillPhraseBtn.hidden = false;
+        dom.drillPhraseBtn.disabled = true;
+        if (dom.replayNewSprintBtn) {
+          dom.replayNewSprintBtn.className = 'btn-secondary-studio';
+        }
+      } else {
+        dom.drillKicker.textContent = 'CLEAN COMPOSURE SPRINT';
+        dom.drillPhraseQuote.textContent =
+          'Zero rough typo or breath-hold clusters detected. Start a fresh passage whenever ready.';
+        dom.drillPhraseBtn.hidden = true;
+        if (dom.replayNewSprintBtn) {
+          dom.replayNewSprintBtn.className = 'btn-primary-studio';
+        }
+      }
+    }
+
+    const delta = model.attemptDelta || null;
+    if (dom.attemptDeltaPanel && dom.attemptDeltaGrid) {
+      if (delta) {
+        dom.attemptDeltaPanel.hidden = false;
+        const speedSign = delta.speed.delta >= 0 ? '+' : '';
+        const accSign = delta.accuracy.delta >= 0 ? '+' : '';
+        const pulseValHtml = delta.peakPulseDelta
+          ? `<div class="delta-values">${formatSignedBpm(delta.peakPulseDelta.from)} → <strong>${formatSignedBpm(delta.peakPulseDelta.to)}</strong></div>
+             <div class="delta-diff ${delta.peakPulseDelta.delta <= 0 ? 'is-good' : 'is-warn'}">${formatSignedBpm(delta.peakPulseDelta.delta)} bpm</div>`
+          : `<div class="delta-values">--</div><div class="delta-diff">Camera off</div>`;
+        const holdsValHtml = delta.breathHolds
+          ? `<div class="delta-values">${delta.breathHolds.from} → <strong>${delta.breathHolds.to}</strong></div>
+             <div class="delta-diff ${delta.breathHolds.to <= delta.breathHolds.from ? 'is-good' : 'is-warn'}">${delta.breathHolds.to === 0 && delta.breathHolds.from > 0 ? 'Cleared' : `${delta.breathHolds.delta >= 0 ? '+' : ''}${delta.breathHolds.delta}`}</div>`
+          : `<div class="delta-values">--</div><div class="delta-diff">Camera off</div>`;
+
+        dom.attemptDeltaGrid.innerHTML = `
+          <div class="delta-cell">
+            <span class="delta-label">Speed</span>
+            <div class="delta-values">${delta.speed.from} → <strong>${delta.speed.to}</strong></div>
+            <div class="delta-diff ${delta.speed.delta >= 0 ? 'is-good' : 'is-warn'}">${speedSign}${delta.speed.delta} WPM</div>
+          </div>
+          <div class="delta-cell">
+            <span class="delta-label">Accuracy</span>
+            <div class="delta-values">${delta.accuracy.from}% → <strong>${delta.accuracy.to}%</strong></div>
+            <div class="delta-diff ${delta.accuracy.delta >= 0 ? 'is-good' : 'is-warn'}">${accSign}${delta.accuracy.delta}%</div>
+          </div>
+          <div class="delta-cell">
+            <span class="delta-label">Peak Pulse Δ</span>
+            ${pulseValHtml}
+          </div>
+          <div class="delta-cell">
+            <span class="delta-label">Breath Holds</span>
+            ${holdsValHtml}
+          </div>
+        `;
+      } else {
+        dom.attemptDeltaPanel.hidden = true;
+      }
+    }
+  }
+
+  function renderRamHistoryRail() {
+    if (!dom.ramHistoryRail || !dom.ramHistoryChips || !dom.ramHistoryCount) return;
+    if (previewMode || app.ramHistory.length === 0) {
+      dom.ramHistoryRail.hidden = true;
+      return;
+    }
+    dom.ramHistoryRail.hidden = false;
+    dom.ramHistoryCount.textContent = `RAM HISTORY · ${app.ramHistory.length}/5`;
+    const frag = document.createDocumentFragment();
+    app.ramHistory.forEach((entry, idx) => {
+      const m = entry.model;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `ram-chip${idx === app.activeHistoryIdx ? ' is-active' : ''}`;
+      const hasHold = Array.isArray(m.holdZones) && m.holdZones.length > 0;
+      const pulseStr = m.peakPulseDeltaBpm !== null ? ` · ${formatSignedBpm(m.peakPulseDeltaBpm)}` : '';
+      btn.innerHTML = `<span class="ram-chip-dot${hasHold ? ' is-hold' : ''}" aria-hidden="true"></span>#${entry.id} · ${m.finalWpm} WPM${pulseStr}`;
+      btn.addEventListener('click', () => {
+        stopReplayPlayback();
+        app.activeHistoryIdx = idx;
+        app.replayModel = m;
+        app.scrubTimeSec = m.initialScrubTimeSec;
+        renderReplayHeaderAndInsights(m);
+        renderDrillAndDeltaSection(m);
+        renderRamHistoryRail();
+        drawReplayCanvas(false);
+      });
+      frag.appendChild(btn);
+    });
+    dom.ramHistoryChips.replaceChildren(frag);
+  }
+
+  function startRoughPhraseDrill() {
+    if (previewMode || !app.activeRoughPhrase) return;
+    const currentModel = getActiveReplayModel();
+    app.drillBaselineAttempt = currentModel;
+    app.drillActive = true;
+    app.drillText = app.activeRoughPhrase.text;
+    app.drillIsCode = Boolean(app.activeRoughPhrase.isCode);
+    resetFreshSprint({ keepDrill: true });
+    showToast('Focused Composure Drill ready — take an unhurried breath and type');
+  }
+
+  /* ========================================================================
+     3-Lane Borderless Synced SVG Timeline + Interactive Playhead & Phrase Sync
+     ======================================================================== */
+  function getReplayViewportMetrics() {
+    const rect = dom.replayCanvasWrap ? dom.replayCanvasWrap.getBoundingClientRect() : null;
+    const viewW = Math.max(320, Math.round((rect && rect.width) || 1120));
+    const viewH = Math.max(220, Math.round((rect && rect.height) || 278));
+    const compact = viewW < 620;
+    const padL = compact ? 12 : 168;
+    const padR = 16;
+    const plotW = Math.max(120, viewW - padL - padR);
+    return {
+      viewW,
+      viewH,
+      compact,
+      padL,
+      padR,
+      plotW,
+      lane1Top: 14,
+      lane1Bot: Math.round(viewH * 0.30),
+      lane2Top: Math.round(viewH * 0.36),
+      lane2Bot: Math.round(viewH * 0.64),
+      lane3Top: Math.round(viewH * 0.70),
+      lane3Bot: viewH - 34,
+      axisY: viewH - 10,
+    };
+  }
+
+  function computeReplayScales(model) {
+    const m = getReplayViewportMetrics();
+    const dur = Math.max(1, model.durationSec);
+
+    let wpmMin = 40;
+    let wpmMax = 100;
+    if (model.wpmSamples.length > 0) {
+      const vals = model.wpmSamples.map((s) => s.wpm);
+      wpmMin = Math.max(0, Math.floor((Math.min(...vals) - 10) / 10) * 10);
+      wpmMax = Math.max(wpmMin + 24, Math.ceil((Math.max(...vals) + 10) / 10) * 10);
+    }
+
+    let pulseMin = -1.5;
+    let pulseMax = 12.0;
+    const validPulse = model.pulseDeltaSamples
+      .filter((s) => typeof s.deltaBpm === 'number' && Number.isFinite(s.deltaBpm))
+      .map((s) => s.deltaBpm);
+    if (validPulse.length > 0) {
+      pulseMin = Math.min(-1.0, Math.floor(Math.min(...validPulse) - 1));
+      pulseMax = Math.max(5.5, Math.ceil(Math.max(...validPulse) + 2));
+    }
+
+    const xOf = (t) => m.padL + (Math.max(0, Math.min(dur, t)) / dur) * m.plotW;
+    const yWpm = (v) =>
+      m.lane1Bot -
+      ((Math.max(wpmMin, Math.min(wpmMax, v)) - wpmMin) / Math.max(1, wpmMax - wpmMin)) *
+        (m.lane1Bot - m.lane1Top);
+    const yBreath = (b) =>
+      (m.lane2Top + m.lane2Bot) * 0.5 -
+      Math.max(-1.1, Math.min(1.1, b)) * ((m.lane2Bot - m.lane2Top) * 0.42);
+    const yPulse = (d) =>
+      m.lane3Bot -
+      ((Math.max(pulseMin, Math.min(pulseMax, d)) - pulseMin) / Math.max(1, pulseMax - pulseMin)) *
+        (m.lane3Bot - m.lane3Top);
+
+    return { ...m, dur, wpmMin, wpmMax, xOf, yWpm, yBreath, yPulse };
+  }
+
+  function buildSmoothSvgPath(points) {
+    if (points.length < 2) return '';
+    let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
+    for (let i = 1; i < points.length - 1; i++) {
+      const xc = (points[i].x + points[i + 1].x) * 0.5;
+      const yc = (points[i].y + points[i + 1].y) * 0.5;
+      d += ` Q ${points[i].x.toFixed(1)} ${points[i].y.toFixed(1)} ${xc.toFixed(1)} ${yc.toFixed(1)}`;
+    }
+    const last = points[points.length - 1];
+    d += ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`;
+    return d;
+  }
+
+  function clipSegmentToRange(seg, startT, endT) {
+    const out = [];
+    for (let i = 0; i < seg.length; i++) {
+      const cur = seg[i];
+      const prev = i > 0 ? seg[i - 1] : null;
+      if (prev && prev.t < startT && cur.t > endT) {
+        const span = Math.max(1e-6, cur.t - prev.t);
+        const f1 = (startT - prev.t) / span;
+        const f2 = (endT - prev.t) / span;
+        out.push({ t: startT, x: prev.x + (cur.x - prev.x) * f1, y: prev.y + (cur.y - prev.y) * f1 });
+        out.push({ t: endT, x: prev.x + (cur.x - prev.x) * f2, y: prev.y + (cur.y - prev.y) * f2 });
+        continue;
+      }
+      if (prev && prev.t < startT && cur.t > startT && cur.t <= endT) {
+        const f = (startT - prev.t) / Math.max(1e-6, cur.t - prev.t);
+        out.push({ t: startT, x: prev.x + (cur.x - prev.x) * f, y: prev.y + (cur.y - prev.y) * f });
+      }
+      if (cur.t >= startT && cur.t <= endT) {
+        out.push(cur);
+      } else if (prev && prev.t >= startT && prev.t <= endT && cur.t > endT) {
+        const f = (endT - prev.t) / Math.max(1e-6, cur.t - prev.t);
+        out.push({ t: endT, x: prev.x + (cur.x - prev.x) * f, y: prev.y + (cur.y - prev.y) * f });
+      }
+    }
+    return out;
+  }
+
+  function updateReplayPhraseHighlight(t, model) {
+    if (!dom.replayPhrasePreview) return;
+    const text = model && model.passageText ? model.passageText : '';
+    if (!text) {
+      dom.replayPhrasePreview.textContent = '';
+      return;
+    }
+
+    // Check if a typo sits near current playhead; snap to its recorded cursor
+    const nearTypo = Array.isArray(model.typos)
+      ? model.typos.find((tp) => Math.abs(tp.t - t) <= 0.85)
+      : null;
+
+    // Resolve cursor at playhead timestamp from typo snap, keyTimeline, or proportional fallback
+    let activeCursor = Math.round((t / Math.max(1, model.durationSec)) * Math.max(0, text.length - 1));
+    if (nearTypo && typeof nearTypo.cursor === 'number' && Number.isFinite(nearTypo.cursor)) {
+      activeCursor = nearTypo.cursor;
+    } else if (Array.isArray(model.keyTimeline) && model.keyTimeline.length > 0) {
+      let best = model.keyTimeline[0];
+      for (const ev of model.keyTimeline) {
+        if (ev.t <= t + 0.05) best = ev;
+        else break;
+      }
+      activeCursor = best.cursor;
+    }
+
+    // Collapse whitespace while preserving exact raw-index -> collapsed-index mapping
+    let flat = '';
+    const rawToFlat = new Array(text.length);
+    let inWs = true;
+    for (let i = 0; i < text.length; i++) {
+      if (/\s/.test(text[i])) {
+        if (!inWs) {
+          flat += ' ';
+          inWs = true;
+        }
+        rawToFlat[i] = Math.max(0, flat.length - 1);
+      } else {
+        inWs = false;
+        rawToFlat[i] = flat.length;
+        flat += text[i];
+      }
+    }
+    flat = flat.trimEnd();
+    if (!flat) {
+      dom.replayPhrasePreview.textContent = '';
+      return;
+    }
+
+    const clampedRaw = Math.max(0, Math.min(text.length - 1, activeCursor));
+    const scaledIdx = Math.max(0, Math.min(flat.length - 1, rawToFlat[clampedRaw] ?? 0));
+    let winStart = Math.max(0, scaledIdx - 22);
+    if (winStart < flat.length && flat[winStart] === ' ') winStart += 1;
+    let winEnd = Math.min(flat.length, winStart + 54);
+    if (winStart > 0 && flat[winStart - 1] !== ' ' && flat[winStart] !== ' ') {
+      const nextSp = flat.indexOf(' ', winStart);
+      if (nextSp !== -1 && nextSp < scaledIdx) winStart = nextSp + 1;
+    }
+    if (winEnd < flat.length && flat[winEnd] !== ' ' && flat[winEnd - 1] !== ' ') {
+      const prevSp = flat.lastIndexOf(' ', winEnd);
+      if (prevSp > scaledIdx) winEnd = prevSp;
+    }
+    const snippet = flat.slice(winStart, winEnd);
+    const relCursor = Math.max(0, Math.min(snippet.length - 1, scaledIdx - winStart));
+
+    let hStart = relCursor;
+    let hEnd = relCursor + 1;
+    if (nearTypo && !/[A-Za-z0-9_]/.test(snippet[relCursor])) {
+      // Exact punctuation/bracket typo highlight (e.g. '(' matching "the bracket typo")
+      hStart = relCursor;
+      hEnd = relCursor + 1;
+    } else {
+      while (hStart > 0 && snippet[hStart - 1] !== ' ') hStart -= 1;
+      hEnd = relCursor;
+      while (hEnd < snippet.length && snippet[hEnd] !== ' ') hEnd += 1;
+      hEnd = Math.max(hStart + 1, hEnd);
+    }
+
+    const before = escapeHtml(snippet.slice(0, hStart));
+    const activeToken = escapeHtml(snippet.slice(hStart, hEnd));
+    const after = escapeHtml(snippet.slice(hEnd));
+    const cls = nearTypo ? 'rp-typo' : 'rp-active';
+    dom.replayPhrasePreview.innerHTML = `${before}<span class="${cls}">${activeToken}</span>${after}`;
+  }
+
+  function updateReplayTransportUI() {
+    if (dom.replayPlayBtn) {
+      dom.replayPlayBtn.setAttribute('aria-pressed', String(app.replayPlaying));
+      dom.replayPlayBtn.setAttribute(
+        'aria-label',
+        app.replayPlaying ? 'Pause replay (Space)' : 'Play replay (Space)'
+      );
+    }
+    if (dom.replayPlayLabel) {
+      dom.replayPlayLabel.textContent = app.replayPlaying ? 'Pause' : 'Play';
+    }
+    if (dom.replayPlayIcon) {
+      dom.replayPlayIcon.innerHTML = app.replayPlaying
+        ? '<rect x="2.2" y="2" width="2.6" height="8" rx="0.6" /><rect x="7.2" y="2" width="2.6" height="8" rx="0.6" />'
+        : '<path d="M2.5 1.8L10.2 6L2.5 10.2V1.8Z" />';
+    }
+    if (dom.replaySpeed1x) dom.replaySpeed1x.classList.toggle('is-active', app.replaySpeed === 1);
+    if (dom.replaySpeed2x) dom.replaySpeed2x.classList.toggle('is-active', app.replaySpeed === 2);
+  }
+
+  function toggleReplayPlayback() {
+    if (app.state !== 'replay') return;
+    const model = getActiveReplayModel();
+    if (!app.replayPlaying && app.scrubTimeSec >= model.durationSec - 0.1) {
+      app.scrubTimeSec = 0;
+    }
+    app.replayPlaying = !app.replayPlaying;
+    updateReplayTransportUI();
+  }
+
+  function updateReplayScrubberPosition(model) {
+    const m = model || getActiveReplayModel();
+    const scales = computeReplayScales(m);
+    const clampedScrub = Math.max(0, Math.min(scales.dur, app.scrubTimeSec));
+    app.scrubTimeSec = clampedScrub;
+
+    if (dom.replayCanvasWrap) {
+      dom.replayCanvasWrap.setAttribute('aria-valuemax', String(Math.round(scales.dur)));
+      dom.replayCanvasWrap.setAttribute('aria-valuenow', clampedScrub.toFixed(1));
+    }
+
+    if (dom.replayScrubberLine) {
+      const pxX = scales.xOf(clampedScrub);
+      dom.replayScrubberLine.style.transform = `translateX(${pxX.toFixed(1)}px)`;
+    }
+    if (dom.replayScrubberDot) {
+      dom.replayScrubberDot.hidden = false;
+    }
+    if (dom.replayClock) {
+      dom.replayClock.textContent = `${formatClockSec(clampedScrub)} / ${formatClockSec(scales.dur)}`;
+    }
+    updateScrubReadout(clampedScrub, m);
+    updateReplayPhraseHighlight(clampedScrub, m);
+  }
+
+  function drawReplayCanvas(animateReveal = false) {
+    if (app.state !== 'replay') return;
+    const model = getActiveReplayModel();
+    const scales = computeReplayScales(model);
+    const pal = getThemePalette(app.theme);
+    const {
+      viewW,
+      viewH,
+      compact,
+      padL,
+      padR,
+      lane1Top,
+      lane1Bot,
+      lane2Top,
+      lane2Bot,
+      lane3Top,
+      lane3Bot,
+      axisY,
+      dur,
+      wpmMin,
+      wpmMax,
+      xOf,
+      yWpm,
+      yBreath,
+      yPulse,
+    } = scales;
+
+    if (dom.replaySvg) {
+      dom.replaySvg.setAttribute('viewBox', `0 0 ${viewW} ${viewH}`);
+      const shouldAnimate = Boolean(animateReveal && !prefersReducedMotion() && !isStaticCapture);
+      const parts = [];
+
+      // Lane separator hairlines
+      const div12 = Math.round((lane1Bot + lane2Top) * 0.5);
+      const div23 = Math.round((lane2Bot + lane3Top) * 0.5);
+      const baseAxisLine = lane3Bot + 8;
+      parts.push(
+        `<line x1="0" y1="${div12}" x2="${viewW}" y2="${div12}" stroke="${pal.hairline}" stroke-width="1" />`,
+        `<line x1="0" y1="${div23}" x2="${viewW}" y2="${div23}" stroke="${pal.hairline}" stroke-width="1" />`,
+        `<line x1="${padL}" y1="${baseAxisLine}" x2="${viewW - padR}" y2="${baseAxisLine}" stroke="${pal.hairline}" stroke-width="1" />`
+      );
+
+      // Left gutter lane labels on desktop
+      if (!compact) {
+        const typosLabel = `${model.typos.length} ${model.typos.length === 1 ? 'typo' : 'typos'}`;
+        const holdSub =
+          model.holdZones.length > 0
+            ? `Hold ${model.holdZones[0].start.toFixed(1)}s–${model.holdZones[0].end.toFixed(1)}s`
+            : model.cameraUsed
+              ? 'Steady breath'
+              : 'Camera off';
+        const breathMetric =
+          model.cameraUsed && model.breathTrace.some((p) => p.norm !== null)
+            ? typeof model.breathRateBpm === 'number' && Number.isFinite(model.breathRateBpm)
+              ? `${model.breathRateBpm.toFixed(1)} br/m`
+              : `${Math.round((model.breathCoverageRatio ?? 1) * 100)}% trace`
+            : '--';
+        const pulseMetric =
+          model.cameraUsed && model.peakPulseDeltaBpm !== null
+            ? `${formatSignedBpm(model.peakPulseDeltaBpm)} bpm`
+            : '--';
+        const blinkSub = model.cameraUsed
+          ? `${model.blinks.length} ${model.blinks.length === 1 ? 'blink' : 'blinks'}`
+          : 'Keyboard-only';
+
+        parts.push(
+          `<text class="replay-lane-kicker" x="0" y="${lane1Top + 14}">CADENCE</text>`,
+          `<text class="replay-lane-metric" x="0" y="${lane1Top + 34}">${model.finalWpm} WPM</text>`,
+          `<text class="replay-lane-sub" x="0" y="${lane1Top + 50}">${escapeHtml(typosLabel)}</text>`,
+
+          `<text class="replay-lane-kicker" x="0" y="${lane2Top + 14}">BREATH WAVE</text>`,
+          `<text class="replay-lane-metric" x="0" y="${lane2Top + 34}">${escapeHtml(breathMetric)}</text>`,
+          `<text class="replay-lane-sub ${model.holdZones.length > 0 ? 'replay-lane-sub-hold' : ''}" x="0" y="${lane2Top + 50}">${escapeHtml(holdSub)}</text>`,
+
+          `<text class="replay-lane-kicker" x="0" y="${lane3Top + 14}">PULSE Δ &amp; BLINKS</text>`,
+          `<text class="replay-lane-metric" x="0" y="${lane3Top + 34}">${escapeHtml(pulseMetric)}</text>`,
+          `<text class="replay-lane-sub" x="0" y="${lane3Top + 50}">${escapeHtml(blinkSub)}</text>`
+        );
+      }
+
+      // 1. Breath-hold vertical translucent bands across all lanes (clickable!)
+      model.holdZones.forEach((zone) => {
+        const zx1 = xOf(zone.start);
+        const zx2 = Math.max(zx1 + 8, xOf(zone.end));
+        const zw = zx2 - zx1;
+        parts.push(
+          `<rect class="replay-clickable" data-jump-time="${zone.start.toFixed(1)}" x="${zx1.toFixed(1)}" y="${lane1Top}" width="${zw.toFixed(1)}" height="${baseAxisLine - lane1Top}" fill="${pal.holdBand}" />`,
+          `<rect x="${zx1.toFixed(1)}" y="${lane2Top}" width="${zw.toFixed(1)}" height="2" fill="${pal.holdCap}" />`,
+          `<text class="replay-callout-label" x="${Math.min(viewW - padR - 64, zx1 + 6).toFixed(1)}" y="${lane2Top + 14}">Hold · ${zone.durationSec.toFixed(1)}s</text>`
+        );
+      });
+
+      // 2. Lane 1: Cadence (WPM) curve + clickable crimson typo markers
+      if (model.wpmSamples.length >= 2) {
+        const wpmPts = model.wpmSamples.map((pt) => ({ x: xOf(pt.t), y: yWpm(pt.wpm) }));
+        parts.push(
+          `<path d="${buildSmoothSvgPath(wpmPts)}" fill="none" stroke="${pal.ink}" stroke-width="1.8" stroke-linecap="round" />`
+        );
+      } else if (model.wpmSamples.length === 1) {
+        const pt = model.wpmSamples[0];
+        parts.push(`<circle cx="${xOf(pt.t).toFixed(1)}" cy="${yWpm(pt.wpm).toFixed(1)}" r="3.5" fill="${pal.ink}" />`);
+      } else {
+        parts.push(
+          `<text class="replay-empty-label" x="${padL + 6}" y="${((lane1Top + lane1Bot) * 0.5 + 4).toFixed(1)}">No WPM samples recorded</text>`
+        );
+      }
+
+      model.typos.forEach((tp, idx) => {
+        const tx = xOf(tp.t);
+        const wpmAtT = model.evalWpm(tp.t);
+        const wpmVal = wpmAtT !== null ? wpmAtT : tp.wpm !== null ? tp.wpm : (wpmMin + wpmMax) * 0.5;
+        const ty = yWpm(wpmVal);
+        parts.push(
+          `<circle class="replay-clickable" data-jump-time="${tp.t.toFixed(2)}" cx="${tx.toFixed(1)}" cy="${ty.toFixed(1)}" r="4.8" fill="${pal.error}" stroke="${pal.canvas}" stroke-width="1.5"><title>Jump to typo at ${tp.t.toFixed(1)}s</title></circle>`
+        );
+        if (idx === 0) {
+          parts.push(
+            `<text class="replay-typo-label" x="${Math.min(viewW - padR - 72, tx + 8).toFixed(1)}" y="${Math.min(lane1Bot - 2, ty + 14).toFixed(1)}">typo · ${tp.t.toFixed(1)}s</text>`
+          );
+        }
+      });
+
+      // 3. Lane 2: Breath Wave (preserves explicit breaks & >1.5s gaps) + Exhale Reset diamond
+      const breathSegments = [];
+      let curBreathSeg = [];
+      for (const b of model.breathTrace) {
+        if (!b || b.norm === null || typeof b.norm !== 'number' || !Number.isFinite(b.norm)) {
+          if (curBreathSeg.length >= 2) breathSegments.push(curBreathSeg);
+          curBreathSeg = [];
+          continue;
+        }
+        if (curBreathSeg.length > 0 && !model.isPreview && b.t - curBreathSeg[curBreathSeg.length - 1].t > 1.5) {
+          if (curBreathSeg.length >= 2) breathSegments.push(curBreathSeg);
+          curBreathSeg = [{ t: b.t, x: xOf(b.t), y: yBreath(b.norm) }];
+        } else {
+          curBreathSeg.push({ t: b.t, x: xOf(b.t), y: yBreath(b.norm) });
+        }
+      }
+      if (curBreathSeg.length >= 2) breathSegments.push(curBreathSeg);
+
+      if (breathSegments.length > 0) {
+        breathSegments.forEach((seg) => {
+          parts.push(
+            `<path d="${buildSmoothSvgPath(seg)}" fill="none" stroke="${pal.calm}" stroke-width="1.9" stroke-linecap="round" />`
+          );
+        });
+        model.holdZones.forEach((zone) => {
+          breathSegments.forEach((seg) => {
+            const holdPts = clipSegmentToRange(seg, zone.start, zone.end);
+            if (holdPts.length >= 2) {
+              parts.push(
+                `<path d="${buildSmoothSvgPath(holdPts)}" fill="none" stroke="${pal.hold}" stroke-width="2.2" stroke-linecap="round" />`
+              );
+            }
+          });
+        });
+        model.exhaleResets.forEach((ex) => {
+          const exX = xOf(ex.t);
+          const bVal = model.evalBreath(ex.t);
+          const exY = yBreath(bVal !== null ? bVal : -0.4);
+          parts.push(
+            `<polygon class="replay-clickable" data-jump-time="${ex.t.toFixed(1)}" points="${exX.toFixed(1)},${(exY - 5).toFixed(1)} ${(exX + 5).toFixed(1)},${exY.toFixed(1)} ${exX.toFixed(1)},${(exY + 5).toFixed(1)} ${(exX - 5).toFixed(1)},${exY.toFixed(1)}" fill="${pal.calm}" />`,
+            `<text class="replay-exhale-label" x="${Math.min(viewW - padR - 95, exX + 9).toFixed(1)}" y="${(exY + 3).toFixed(1)}">Exhale reset · ${ex.t.toFixed(1)}s</text>`
+          );
+        });
+      } else {
+        const msg =
+          app.cameraState === 'error'
+            ? 'Camera error — retry Stop (Esc) or close the local server'
+            : model.cameraUsed
+              ? 'Breath trace was still calibrating during this sprint'
+              : 'Camera off — keyboard-only cadence replay';
+        parts.push(
+          `<text class="replay-empty-label" x="${padL + 6}" y="${((lane2Top + lane2Bot) * 0.5 + 4).toFixed(1)}">${escapeHtml(msg)}</text>`
+        );
+      }
+
+      // 4. Lane 3: Pulse Δ curve + baseline blink ticks
+      const pulseSegments = [];
+      let curPulseSeg = [];
+      for (const p of model.pulseDeltaSamples) {
+        if (!p || p.deltaBpm === null || typeof p.deltaBpm !== 'number' || !Number.isFinite(p.deltaBpm)) {
+          if (curPulseSeg.length >= 2) pulseSegments.push(curPulseSeg);
+          curPulseSeg = [];
+          continue;
+        }
+        if (curPulseSeg.length > 0 && !model.isPreview && p.t - curPulseSeg[curPulseSeg.length - 1].t > 6.0) {
+          if (curPulseSeg.length >= 2) pulseSegments.push(curPulseSeg);
+          curPulseSeg = [{ t: p.t, x: xOf(p.t), y: yPulse(p.deltaBpm) }];
+        } else {
+          curPulseSeg.push({ t: p.t, x: xOf(p.t), y: yPulse(p.deltaBpm) });
+        }
+      }
+      if (curPulseSeg.length >= 2) pulseSegments.push(curPulseSeg);
+
+      if (model.cameraUsed && pulseSegments.length > 0) {
+        pulseSegments.forEach((seg) => {
+          parts.push(
+            `<path d="${buildSmoothSvgPath(seg)}" fill="none" stroke="${pal.hold}" stroke-width="1.65" stroke-linecap="round" opacity="0.88" />`
+          );
+        });
+      } else if (!model.cameraUsed) {
+        parts.push(
+          `<text class="replay-empty-label" x="${padL + 6}" y="${((lane3Top + lane3Bot) * 0.5 + 3).toFixed(1)}">Enable Camera next sprint to inspect live pulse delta &amp; blink rhythm</text>`
+        );
+      }
+
+      model.blinks.forEach((bt) => {
+        const bx = xOf(bt);
+        parts.push(
+          `<line x1="${bx.toFixed(1)}" y1="${baseAxisLine - 5}" x2="${bx.toFixed(1)}" y2="${baseAxisLine + 4}" stroke="${pal.blink}" stroke-width="1.25" />`
+        );
+      });
+      model.blinkGaps.forEach((gap) => {
+        parts.push(
+          `<line x1="${xOf(gap.start).toFixed(1)}" y1="${baseAxisLine}" x2="${xOf(gap.end).toFixed(1)}" y2="${baseAxisLine}" stroke="${pal.hold}" stroke-width="2" stroke-dasharray="3 3" />`
+        );
+      });
+
+      // 5. Time axis ticks
+      const step = compact ? (dur <= 30 ? 10 : 15) : dur <= 20 ? 5 : dur <= 70 ? 10 : 15;
+      for (let s = 0; s <= Math.floor(dur); s += step) {
+        const tx = xOf(s);
+        const anchor = s === 0 ? 'start' : s === Math.floor(dur) ? 'end' : 'middle';
+        parts.push(`<text class="replay-axis-text" x="${tx.toFixed(1)}" y="${axisY}" text-anchor="${anchor}">${s}s</text>`);
+      }
+      if (Math.floor(dur) % step >= step * 0.45) {
+        parts.push(`<text class="replay-axis-text" x="${xOf(dur).toFixed(1)}" y="${axisY}" text-anchor="end">${Math.round(dur)}s</text>`);
+      }
+
+      dom.replaySvg.classList.remove('is-revealed');
+      dom.replaySvg.innerHTML = parts.join('');
+      app.replayRenderedModel = model;
+
+      if (shouldAnimate) {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (dom.replaySvg) dom.replaySvg.classList.add('is-revealed');
+          });
+        });
+      } else {
+        dom.replaySvg.classList.add('is-revealed');
+      }
+    }
+
+    updateReplayScrubberPosition(model);
+  }
+
+  function updateScrubReadout(t, model) {
+    const m = model || getActiveReplayModel();
+    const wpmVal = m.evalWpm(t);
+    const pulseVal = m.evalPulseDelta(t);
+    const activeZone = m.findHoldZone(t);
+
+    const wpmText = wpmVal !== null ? `${Math.round(wpmVal)} wpm` : '-- wpm';
+    let pulseText;
+    let pulseClass = '';
+    if (pulseVal !== null) {
+      pulseText = `${formatSignedBpm(pulseVal)} bpm`;
+      pulseClass = pulseVal > 5.5 ? 'is-amber' : 'is-jade';
+    } else {
+      pulseText = !m.cameraUsed && app.cameraState === 'off' ? 'Camera off' : '-- bpm';
+    }
+
+    let breathLabel;
+    let breathClass = '';
+    const breathVal = m.evalBreath(t);
+    if (!m.cameraUsed) {
+      breathLabel = 'Keyboard-only';
+    } else if (activeZone) {
+      breathLabel = `Hold ${(t - activeZone.start).toFixed(1)}s`;
+      breathClass = 'is-amber';
+    } else if (breathVal !== null) {
+      breathLabel = 'Smooth breath';
+      breathClass = 'is-jade';
+    } else if (m.breathTrace.some((p) => p && p.norm !== null)) {
+      breathLabel = 'No breath sample';
+    } else {
+      breathLabel = 'Breath calibrating';
+    }
+
+    if (dom.replayScrubReadout) {
+      dom.replayScrubReadout.innerHTML = `
+        <span class="scrub-time">${t.toFixed(1)}s</span>
+        <span class="whisper-sep" aria-hidden="true">·</span>
+        <span>${wpmText}</span>
+        <span class="whisper-sep" aria-hidden="true">·</span>
+        <span class="${pulseClass}">${pulseText}</span>
+        <span class="whisper-sep" aria-hidden="true">·</span>
+        <span class="${breathClass}">${breathLabel}</span>
+      `;
+    }
+  }
+
+  /* ========================================================================
+     Local SSE Stream
+     ======================================================================== */
+  function connectSse() {
+    if (previewMode || !app.ownerToken || typeof EventSource === 'undefined') return;
+    if (app.eventSource) {
+      try { app.eventSource.close(); } catch (_) {}
+      app.eventSource = null;
+    }
+    app.sseConnected = false;
+    let resolveReady = null;
+    app.sseReadyPromise = new Promise((resolve) => {
+      resolveReady = resolve;
+    });
+    const es = new EventSource(`/api/events?token=${encodeURIComponent(app.ownerToken)}`);
+    app.eventSource = es;
+
+    es.addEventListener('open', () => {
+      app.sseConnected = true;
+      if (resolveReady) {
+        resolveReady(true);
+        resolveReady = null;
+      }
+    });
+
+    es.addEventListener('state', (ev) => {
+      app.sseConnected = true;
+      if (resolveReady) {
+        resolveReady(true);
+        resolveReady = null;
+      }
+      try {
+        applyServerSnapshot(JSON.parse(ev.data));
+      } catch (_) {}
+    });
+
+    es.addEventListener('framing', (ev) => {
+      try {
+        app.framing = JSON.parse(ev.data);
+        updateTelemetryUI();
+      } catch (_) {}
+    });
+
+    es.addEventListener('frame', (ev) => {
+      try {
+        const frame = JSON.parse(ev.data);
+        if (frame && frame.dataUrl && app.cameraState === 'active') {
+          app.hasLiveVideoFrame = true;
+          if (dom.mirrorPipPlaceholder) dom.mirrorPipPlaceholder.hidden = true;
+          if (dom.mirrorPipImg) {
+            dom.mirrorPipImg.hidden = false;
+            dom.mirrorPipImg.src = frame.dataUrl;
+          }
+          if (dom.preflightPlaceholder) dom.preflightPlaceholder.hidden = true;
+          if (dom.preflightMirrorImg) {
+            dom.preflightMirrorImg.hidden = false;
+            dom.preflightMirrorImg.src = frame.dataUrl;
+          }
+        }
+      } catch (_) {}
+    });
+
+    es.addEventListener('toast', (ev) => {
+      try {
+        const payload = JSON.parse(ev.data);
+        if (payload && payload.reason === 'live_exhale') {
+          app.audio.playExhaleResolve();
+        }
+        if (payload && payload.message) showToast(payload.message);
+      } catch (_) {}
+    });
+
+    es.addEventListener('error', (ev) => {
+      if (ev && ev.data) {
+        try {
+          const payload = JSON.parse(ev.data);
+          if (payload && payload.fatal) {
+            app.cameraState = 'error';
+            app.cameraError = {
+              code: payload.code || 'SDK_ERROR',
+              message: payload.message || 'Camera error',
+            };
+            updateTelemetryUI();
+          }
+          if (payload && payload.message) showToast(payload.message);
+        } catch (_) {}
+      }
+    });
+  }
+
+  /* ========================================================================
+     Client Staleness Expiry + 60fps Animation & Timed Countdown / Replay Loop
+     ======================================================================== */
+  function expireClientStaleSignals(nowPerf) {
+    if (previewMode || !app.cameraOn) return;
+    let changed = false;
+    if (app.calibration.breathStable && app.lastBreathTraceUpdatePerfMs !== null && nowPerf - app.lastBreathTraceUpdatePerfMs > 3500) {
+      app.calibration.breathStable = false;
+      app.liveUpperTrace = [];
+      app.breathHoldSec = 0;
+      app.activeHoldStartSec = null;
+      app.lastBreathTraceUpdatePerfMs = null;
+      if (app.state === 'tension') app.state = 'calm';
+      changed = true;
+    }
+    if (app.calibration.pulseStable && app.lastPulseUpdatePerfMs !== null && nowPerf - app.lastPulseUpdatePerfMs > 5500) {
+      app.calibration.pulseStable = false;
+      app.pulseDelta = null;
+      app.baselineBpm = null;
+      app.livePulseHistory = [];
+      app.lastPulseUpdatePerfMs = null;
+      changed = true;
+    }
+    if (app.calibration.blinkStable && app.lastBlinkUpdatePerfMs !== null && nowPerf - app.lastBlinkUpdatePerfMs > 6500) {
+      app.calibration.blinkStable = false;
+      app.blinkRate = null;
+      app.liveBlinks = [];
+      app.lastBlinkUpdatePerfMs = null;
+      changed = true;
+    }
+    if (app.calibration.breathRateStable && app.lastBreathRateUpdatePerfMs !== null && nowPerf - app.lastBreathRateUpdatePerfMs > 8500) {
+      app.calibration.breathRateStable = false;
+      app.breathRate = null;
+      app.lastBreathRateUpdatePerfMs = null;
+      changed = true;
+    }
+    if (changed) {
+      if (!app.calibration.pulseStable && !app.calibration.breathStable && app.state !== 'replay') {
+        app.state = 'calibrating';
+        app.calibration.isCalibrating = true;
+      }
+      updateTelemetryUI();
+    }
+  }
+
+  let lastFrameMs = performance.now();
+  function animate(now) {
+    const dt = Math.min(0.05, (now - lastFrameMs) / 1000);
+    lastFrameMs = now;
+
+    if (!isStaticCapture) {
+      if (app.state === 'replay') {
+        if (app.replayPlaying) {
+          const model = getActiveReplayModel();
+          app.scrubTimeSec += dt * app.replaySpeed;
+          if (app.scrubTimeSec >= model.durationSec) {
+            app.scrubTimeSec = model.durationSec;
+            app.replayPlaying = false;
+            updateReplayTransportUI();
+          }
+          updateReplayScrubberPosition(model);
+        }
+      } else {
+        expireClientStaleSignals(now);
+        const reduced = prefersReducedMotion();
+        if (!reduced) {
+          app.animPhase += dt * 1.42;
+        }
+        drawBreathHorizon();
+
+        if (app.sprintStartMs && !app.sprintCompleting) {
+          updateSprintClockMeta();
+          updateProgress();
+          const limitSec = getTimedLimitSec();
+          if (limitSec && (now - app.sprintStartMs) / 1000 >= limitSec) {
+            finishLiveSprint();
+          }
+        }
+
+        // Smooth 60fps GPU ochre breath-hold aura pulse (strictly transform + opacity)
+        if (dom.caretHalo && app.state === 'tension' && !reduced) {
+          const wave = 0.5 + 0.5 * Math.sin(app.animPhase * 1.55);
+          const scale = (1 + 0.22 * wave).toFixed(4);
+          const opacity = (0.68 + 0.30 * wave).toFixed(3);
+          dom.caretHalo.style.transform = `translate3d(${app.caretPos.x}px, ${app.caretPos.y}px, 0) scale(${scale})`;
+          dom.caretHalo.style.opacity = opacity;
+        } else if (dom.caretHalo && dom.caretHalo.style.opacity) {
+          dom.caretHalo.style.opacity = '';
+        }
+      }
+
+      requestAnimationFrame(animate);
+    }
+  }
+
+  /* ========================================================================
+     Custom Paste Dialog (RAM-only, Modern Web Guidance closedby fallback)
+     ======================================================================== */
+  function openCustomPasteModal() {
+    if (!dom.customPasteDialog) return;
+    if (dom.customTextInput) {
+      dom.customTextInput.value = app.customText || '';
+      updateCustomPasteCounter();
+    }
+    if (!dom.customPasteDialog.open && typeof dom.customPasteDialog.showModal === 'function') {
+      dom.customPasteDialog.showModal();
+      if (dom.customTextInput) dom.customTextInput.focus();
+    }
+  }
+
+  function updateCustomPasteCounter() {
+    if (!dom.customTextInput) return;
+    const len = dom.customTextInput.value.trim().length;
+    if (dom.customCharCount) dom.customCharCount.textContent = `${len} / 1200 chars`;
+    if (dom.applyCustomBtn) dom.applyCustomBtn.disabled = len < 8;
+  }
+
+  function applyCustomPaste() {
+    if (!dom.customTextInput) return;
+    let raw = dom.customTextInput.value.replace(/\r\n?/g, '\n').trim();
+    if (raw.length < 8) return;
+    if (app.customFormat === 'prose') {
+      raw = raw.replace(/\s+/g, ' ');
+    }
+    app.customText = raw.slice(0, 1200);
+    app.passageMode = 'custom';
+    app.drillActive = false;
+    syncModeTabUI();
+    if (dom.customPasteDialog && dom.customPasteDialog.open) {
+      dom.customPasteDialog.close();
+    }
+    resetFreshSprint();
+    showToast('Custom text loaded in RAM — start typing');
+  }
+
+  /* ========================================================================
+     Event Wiring & Clean Hardware Release
+     ======================================================================== */
+  window.addEventListener('keydown', handleTypingKey);
+
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (previewMode || !app.ownerToken) return;
+      sendVisibilityHeartbeat(isWindowVisible());
+    });
+  }
+
+  window.addEventListener('beforeunload', () => {
+    if (previewMode) return;
+    const mustStop = shouldSendCameraStop();
+    invalidatePendingStartAttempt();
+    if (app.heartbeatTimer) {
+      clearInterval(app.heartbeatTimer);
+      app.heartbeatTimer = null;
+    }
+    if (app.ownerToken && mustStop && navigator.sendBeacon) {
+      const payload = new Blob([JSON.stringify({ ownerToken: app.ownerToken })], {
+        type: 'application/json',
+      });
+      navigator.sendBeacon('/api/camera/stop', payload);
+    }
+  });
+
+  dom.typingRunway.addEventListener('click', () => {
+    dom.typingRunway.focus();
+  });
+
+  if (dom.modeButtons && typeof dom.modeButtons.forEach === 'function') {
+    dom.modeButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.dataset.passageMode;
+        if (nextMode === 'custom') {
+          openCustomPasteModal();
+          return;
+        }
+        app.passageMode = nextMode;
+        app.drillActive = false;
+        syncModeTabUI();
+        resetFreshSprint();
+      });
+    });
+  }
+
+  if (dom.sprintModeButtons && typeof dom.sprintModeButtons.forEach === 'function') {
+    dom.sprintModeButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        app.sprintMode = btn.dataset.sprintMode || 'passage';
+        syncModeTabUI();
+        resetFreshSprint();
+        const label =
+          app.sprintMode === 'zen'
+            ? 'Zen untimed mode — WPM hidden, gentle tracking relief active'
+            : app.sprintMode === 'passage'
+              ? 'Passage sprint mode'
+              : `${app.sprintMode} timed sprint ready`;
+        showToast(label);
+      });
+    });
+  }
+
+  if (dom.themePaperBtn) {
+    dom.themePaperBtn.addEventListener('click', () => applyTheme('paper', true));
+  }
+  if (dom.themeObsidianBtn) {
+    dom.themeObsidianBtn.addEventListener('click', () => applyTheme('obsidian', true));
+  }
+
+  if (dom.audioToggleBtn) {
+    dom.audioToggleBtn.addEventListener('click', () => {
+      app.audio.enabled = !app.audio.enabled;
+      dom.audioToggleBtn.setAttribute('aria-pressed', String(app.audio.enabled));
+      if (dom.audioLabel) dom.audioLabel.textContent = app.audio.enabled ? 'Sound' : 'Muted';
+      if (dom.audioIconOn) dom.audioIconOn.hidden = !app.audio.enabled;
+      if (dom.audioIconOff) dom.audioIconOff.hidden = app.audio.enabled;
+      if (app.audio.enabled) app.audio.playKeyHit(6);
+    });
+  }
+
+  if (dom.pipToggleBtn) {
+    dom.pipToggleBtn.addEventListener('click', () => {
+      app.pipVisible = !app.pipVisible;
+      updatePreflightAndMirrorUI();
+      syncServerMirrorVisibility(app.pipVisible);
+    });
+  }
+
+  if (dom.pipCloseBtn) {
+    dom.pipCloseBtn.addEventListener('click', () => {
+      app.pipVisible = false;
+      updatePreflightAndMirrorUI();
+      syncServerMirrorVisibility(false);
+    });
+  }
+
+  if (dom.skipCalibrationBtn) {
+    dom.skipCalibrationBtn.addEventListener('click', () => {
+      app.calibrationSkipped = true;
+      updatePreflightAndMirrorUI();
+      if (dom.typingRunway && typeof dom.typingRunway.focus === 'function') {
+        dom.typingRunway.focus();
+      }
+      showToast('Typing immediately — calibration continues quietly in the background');
+    });
+  }
+
+  if (dom.nextPassageBtn) {
+    dom.nextPassageBtn.addEventListener('click', advanceToNextPassage);
+  }
+
+  if (dom.exitDrillBtn) {
+    dom.exitDrillBtn.addEventListener('click', () => {
+      app.drillActive = false;
+      app.drillText = '';
+      resetFreshSprint();
+    });
+  }
+
+  if (dom.drillPhraseBtn) {
+    dom.drillPhraseBtn.addEventListener('click', startRoughPhraseDrill);
+  }
+
+  if (dom.topNewSprintBtn) {
+    dom.topNewSprintBtn.addEventListener('click', () => {
+      advanceToNextPassage();
+    });
+  }
+
+  if (dom.replayPlayBtn) {
+    dom.replayPlayBtn.addEventListener('click', toggleReplayPlayback);
+  }
+  if (dom.replaySpeed1x) {
+    dom.replaySpeed1x.addEventListener('click', () => {
+      app.replaySpeed = 1;
+      updateReplayTransportUI();
+    });
+  }
+  if (dom.replaySpeed2x) {
+    dom.replaySpeed2x.addEventListener('click', () => {
+      app.replaySpeed = 2;
+      updateReplayTransportUI();
+    });
+  }
+
+  // Custom Paste Dialog handlers
+  if (dom.customTextInput) {
+    dom.customTextInput.addEventListener('input', updateCustomPasteCounter);
+  }
+  if (dom.customFmtProse && dom.customFmtCode) {
+    const setFmt = (fmt) => {
+      app.customFormat = fmt === 'code' ? 'code' : 'prose';
+      dom.customFmtProse.classList.toggle('is-active', app.customFormat === 'prose');
+      dom.customFmtCode.classList.toggle('is-active', app.customFormat === 'code');
+    };
+    dom.customFmtProse.addEventListener('click', () => setFmt('prose'));
+    dom.customFmtCode.addEventListener('click', () => setFmt('code'));
+  }
+  if (dom.applyCustomBtn) dom.applyCustomBtn.addEventListener('click', applyCustomPaste);
+  if (dom.closeCustomBtn) dom.closeCustomBtn.addEventListener('click', () => dom.customPasteDialog.close());
+  if (dom.cancelCustomBtn) dom.cancelCustomBtn.addEventListener('click', () => dom.customPasteDialog.close());
+
+  // Feature-detected light-dismiss fallback for browsers without native dialog[closedby]
+  if (
+    typeof HTMLDialogElement !== 'undefined' &&
+    !('closedBy' in HTMLDialogElement.prototype) &&
+    dom.customPasteDialog
+  ) {
+    const isOutside = (e, dlg) => {
+      const r = dlg.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    dom.customPasteDialog.addEventListener('pointerdown', (e) => {
+      pressedOutside = isOutside(e, dom.customPasteDialog);
+    });
+    dom.customPasteDialog.addEventListener('pointerup', (e) => {
+      if (pressedOutside && isOutside(e, dom.customPasteDialog)) dom.customPasteDialog.close();
+    });
+  }
+
+  function openConsentModal() {
+    dom.consentCheck.checked = false;
+    updateModalControls();
+    if (!dom.consentDialog.open) {
+      dom.consentDialog.showModal();
+      if (!dom.consentCheck.disabled) {
+        dom.consentCheck.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  dom.consentDialog.addEventListener('cancel', () => {
+    const mustStop = shouldSendCameraStop();
+    invalidatePendingStartAttempt();
+    if (!previewMode && mustStop) {
+      requestCameraStop();
+    }
+  });
+
+  dom.consentCheck.addEventListener('change', () => {
+    updateModalControls();
+  });
+
+  dom.camToggleBtn.addEventListener('click', () => {
+    if (previewMode) {
+      showToast('Sample preview (offline) — camera controls are disabled');
+      return;
+    }
+    if (shouldSendCameraStop()) {
+      requestCameraStop();
+    } else if (app.cameraState === 'off') {
+      openConsentModal();
+    }
+  });
+
+  dom.openConsentBtn.addEventListener('click', openConsentModal);
+  dom.closeConsentBtn.addEventListener('click', () => dom.consentDialog.close());
+
+  if (dom.modalStopCameraBtn) {
+    dom.modalStopCameraBtn.addEventListener('click', async () => {
+      if (previewMode) return;
+      const stopped = await requestCameraStop();
+      if (stopped && dom.consentDialog.open) dom.consentDialog.close();
+    });
+  }
+
+  if (dom.replayRetryStopBtn) {
+    dom.replayRetryStopBtn.addEventListener('click', async () => {
+      if (previewMode) return;
+      await requestCameraStop();
+    });
+  }
+
+  dom.confirmCameraBtn.addEventListener('click', async () => {
+    if (previewMode) {
+      showToast('Sample preview (offline) — camera controls are disabled');
+      return;
+    }
+    if (!dom.consentCheck.checked) return;
+    dom.consentDialog.close();
+    await requestCameraStart();
+  });
+
+  dom.keyboardOnlyBtn.addEventListener('click', async () => {
+    const mustStop = shouldSendCameraStop();
+    invalidatePendingStartAttempt();
+    dom.consentDialog.close();
+    if (previewMode) {
+      showToast('Sample preview (offline)');
+      return;
+    }
+    if (mustStop) {
+      const stopped = await requestCameraStop(true);
+      if (!stopped) return;
+    }
+    showToast('Continuing without camera (Keyboard-Only mode)');
+  });
+
+  dom.keyboardExhaleBtn.addEventListener('click', triggerKeyboardExhaleFallback);
+  dom.restartSprintBtn.addEventListener('click', () => resetFreshSprint());
+  dom.replayNewSprintBtn.addEventListener('click', () => {
+    const lib = getLibrary();
+    if (app.passageMode === 'code') app.codeIndex = (app.codeIndex + 1) % lib.code.length;
+    else if (app.passageMode === 'prose') app.proseIndex = (app.proseIndex + 1) % lib.prose.length;
+    resetFreshSprint();
+  });
+  dom.exportJsonBtn.addEventListener('click', exportSessionJson);
+  dom.footerExportBtn.addEventListener('click', exportSessionJson);
+  dom.clearSessionBtn.addEventListener('click', clearSessionData);
+  dom.footerClearBtn.addEventListener('click', clearSessionData);
+
+  // Interactive Replay Timeline: click any typo dot / hold band to jump, or scrub anywhere
+  let isScrubDragging = false;
+  function scrubFromPointer(e, forceClick = false) {
+    if (app.state !== 'replay' || !dom.replayCanvasWrap) return;
+    // Direct jump when user clicks a crimson typo circle, amber hold band, or exhale diamond
+    if (forceClick && e && e.target && typeof e.target.getAttribute === 'function') {
+      const jumpAttr = e.target.getAttribute('data-jump-time');
+      if (jumpAttr !== null) {
+        const jumpSec = Number(jumpAttr);
+        if (Number.isFinite(jumpSec)) {
+          stopReplayPlayback();
+          app.scrubTimeSec = Math.max(0, jumpSec);
+          updateReplayScrubberPosition(getActiveReplayModel());
+          return;
+        }
+      }
+    }
+    const model = getActiveReplayModel();
+    const rect = dom.replayCanvasWrap.getBoundingClientRect();
+    const m = getReplayViewportMetrics();
+    const relX = e.clientX - rect.left - m.padL;
+    const frac = Math.max(0, Math.min(1, relX / m.plotW));
+    app.scrubTimeSec = +(frac * Math.max(1, model.durationSec)).toFixed(1);
+    updateReplayScrubberPosition(model);
+  }
+
+  dom.replayCanvasWrap.addEventListener('pointerdown', (e) => {
+    isScrubDragging = true;
+    stopReplayPlayback();
+    scrubFromPointer(e, true);
+  });
+  dom.replayCanvasWrap.addEventListener('pointermove', (e) => {
+    if (isScrubDragging) scrubFromPointer(e, false);
+  });
+  window.addEventListener('pointerup', () => {
+    isScrubDragging = false;
+  });
+  dom.replayCanvasWrap.addEventListener('click', (e) => scrubFromPointer(e, true));
+
+  window.addEventListener('resize', () => {
+    syncSegmentedThumbs();
+    if (app.state === 'replay') {
+      drawReplayCanvas(false);
+    } else {
+      updateCaretPosition();
+      drawBreathHorizon();
+    }
+  });
+
+  /* ========================================================================
+     Bootstrap (Camera ALWAYS OFF on launch unless explicit offline ?preview=...)
+     ======================================================================== */
+  function bootstrap() {
+    applyTheme(app.theme, false);
+    syncModeTabUI();
+
+    if (previewMode) {
+      if (dom.previewBadge) dom.previewBadge.hidden = false;
+      if (dom.consentPreviewBadge) dom.consentPreviewBadge.hidden = false;
+      if (dom.exportJsonBtn) dom.exportJsonBtn.disabled = true;
+      if (dom.footerExportBtn) dom.footerExportBtn.disabled = true;
+      if (dom.clearSessionBtn) dom.clearSessionBtn.disabled = true;
+      if (dom.footerClearBtn) dom.footerClearBtn.disabled = true;
+    }
+
+    if (previewMode === 'calibrating') {
+      const fx = PREVIEW_FIXTURES.calibrating;
+      app.cameraState = 'active';
+      app.cameraOn = true;
+      app.pipVisible = true;
+      app.fps = fx.fps;
+      app.cursor = fx.proseCursor;
+      app.previewElapsedSec = fx.elapsedSec;
+      app.wpm = fx.wpm;
+      app.acc = fx.acc;
+      app.framing = fx.framing;
+      app.calibration.isCalibrating = true;
+      app.calibration.pulseWarmupElapsedSec = fx.pulseWarmupElapsedSec;
+      app.calibration.breathWarmupElapsedSec = fx.breathWarmupElapsedSec;
+      showView('calibrating');
+    } else if (previewMode === 'tension') {
+      const fx = PREVIEW_FIXTURES.tension;
+      app.cameraState = 'active';
+      app.cameraOn = true;
+      app.pipVisible = true;
+      app.fps = fx.fps;
+      app.passageMode = fx.mode || 'code';
+      syncModeTabUI();
+      loadActivePassage();
+      app.cursor = Math.min(app.activePassageText.length - 1, fx.codeCursor);
+      app.wrongSet = new Set(fx.codeWrongIndices);
+      app.previewElapsedSec = fx.elapsedSec;
+      app.wpm = fx.wpm;
+      app.acc = fx.acc;
+      app.baselineBpm = fx.baselineBpm;
+      app.pulseDelta = fx.pulseDelta;
+      app.breathRate = fx.breathRate;
+      app.breathHoldSec = fx.breathHoldSec;
+      app.blinkRate = fx.blinkRate;
+      app.framing = fx.framing;
+      app.calibration.pulseStable = true;
+      app.calibration.breathStable = true;
+      app.calibration.breathRateStable = true;
+      app.calibration.blinkStable = true;
+      showView('tension');
+    } else if (previewMode === 'replay') {
+      app.cameraState = 'off';
+      app.cameraOn = false;
+      app.replayModel = buildPreviewReplayModel();
+      app.passageMode = app.replayModel.mode || 'code';
+      syncModeTabUI();
+      app.scrubTimeSec = app.replayModel.initialScrubTimeSec;
+      app.framing = {
+        status: 'off',
+        ringTone: 'muted',
+        label: 'Camera off',
+        shortLabel: 'Camera off',
+      };
+      showView('replay');
+    } else {
+      // Production default: camera OFF, ready for immediate typing or explicit Consent Gate
+      app.cameraState = 'off';
+      app.cameraOn = false;
+      app.cursor = 0;
+      loadActivePassage();
+      showView('calm');
+      if (previewMode === 'consent') {
+        openConsentModal();
+      } else if (previewMode) {
+        showToast('Sample preview (offline) — read-only mode');
+      } else {
+        claimSessionOwner();
+      }
+    }
+
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => {
+        syncSegmentedThumbs();
+        updateCaretPosition();
+        drawBreathHorizon();
+        drawReplayCanvas();
+      });
+    }
+    syncSegmentedThumbs();
+
+    if (!isStaticCapture) {
+      requestAnimationFrame(animate);
+    }
+  }
+
+  bootstrap();
+})();

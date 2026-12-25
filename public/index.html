@@ -1,0 +1,717 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="paper">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light" />
+  <title>KeyCadence — Bio-Adaptive Composure Typing Studio</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('keycadence-theme');
+        if (saved === 'obsidian' || saved === 'paper') {
+          document.documentElement.dataset.theme = saved;
+          var meta = document.querySelector('meta[name="color-scheme"]');
+          if (meta) meta.content = saved === 'obsidian' ? 'dark' : 'light';
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="icon" type="image/svg+xml" href="./brand-mark.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body data-state="calm" data-camera="off" data-mode="prose" data-sprint-mode="passage" data-theme="paper">
+  <div class="studio-shell">
+    <!-- ==================== FLOATING STUDIO TOP BAR ==================== -->
+    <header class="top-bar" role="banner">
+      <div class="top-left">
+        <a class="brand" href="#stage" aria-label="KeyCadence Studio">
+          <span class="brand-mark-badge" aria-hidden="true">
+            <svg class="brand-mark" width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path d="M6.5 4.75V10.75C6.5 13.85 8.95 16.25 12 16.25C15.05 16.25 17.5 13.85 17.5 10.75V4.75" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M12 16.25V20.75" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+              <path class="brand-caret-stroke" d="M12 3.5V12.25" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+              <circle cx="12" cy="20.85" r="1.2" fill="currentColor" />
+            </svg>
+          </span>
+          <span class="brand-name">KeyCadence</span>
+          <span class="brand-replay-tag" id="brandReplayTag" hidden>/ Replay</span>
+        </a>
+        <span class="preview-badge" id="previewBadge" hidden>Sample Preview (Offline)</span>
+      </div>
+
+      <nav class="top-nav" id="studioControls" aria-label="Studio passage and pacing controls">
+        <div class="mode-tabs seg-pill-group" role="group" aria-label="Passage mode">
+          <span class="seg-thumb" aria-hidden="true"></span>
+          <button type="button" class="mode-tab is-active" data-passage-mode="prose" aria-pressed="true">Prose</button>
+          <span class="nav-pipe" aria-hidden="true"></span>
+          <button type="button" class="mode-tab" data-passage-mode="code" aria-pressed="false">Code</button>
+          <span class="nav-pipe" aria-hidden="true"></span>
+          <button type="button" class="mode-tab" data-passage-mode="custom" id="customModeBtn" aria-pressed="false">Custom</button>
+        </div>
+
+        <span class="nav-divider" aria-hidden="true"></span>
+
+        <div class="sprint-mode-tabs seg-pill-group" role="group" aria-label="Sprint pacing mode">
+          <span class="seg-thumb" aria-hidden="true"></span>
+          <button type="button" class="sprint-tab is-active" data-sprint-mode="passage" aria-pressed="true">Passage</button>
+          <button type="button" class="sprint-tab" data-sprint-mode="45s" aria-pressed="false">45s</button>
+          <button type="button" class="sprint-tab" data-sprint-mode="60s" aria-pressed="false">60s</button>
+          <button type="button" class="sprint-tab" data-sprint-mode="zen" aria-pressed="false">Zen</button>
+        </div>
+      </nav>
+
+      <div class="top-right">
+        <div class="theme-switch seg-pill-group" role="group" aria-label="Studio color theme">
+          <span class="seg-thumb" aria-hidden="true"></span>
+          <button type="button" class="theme-btn is-active" id="themePaperBtn" data-theme-choice="paper" aria-pressed="true">
+            <svg class="theme-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="4.2" stroke="currentColor" stroke-width="1.9" />
+              <path d="M12 2.75V5M12 19V21.25M4.75 12H2.5M21.5 12H19.25M6.87 6.87L5.28 5.28M18.72 18.72L17.13 17.13M17.13 6.87L18.72 5.28M5.28 18.72L6.87 17.13" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+            <span>Paper</span>
+          </button>
+          <span class="nav-pipe" aria-hidden="true"></span>
+          <button type="button" class="theme-btn" id="themeObsidianBtn" data-theme-choice="obsidian" aria-pressed="false">
+            <svg class="theme-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M20.2 14.8A8.2 8.2 0 0 1 9.2 3.8A8.4 8.4 0 1 0 20.2 14.8Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" />
+            </svg>
+            <span>Obsidian</span>
+          </button>
+        </div>
+
+        <button type="button" class="quiet-nav-btn" id="openConsentBtn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 3.2L4.5 6.4V11.6C4.5 16.2 7.7 20 12 21C16.3 20 19.5 16.2 19.5 11.6V6.4L12 3.2Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+            <path d="M9.2 12.1L11.1 14L15 10.1" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Consent</span>
+        </button>
+
+        <div class="camera-status" id="cameraPill" aria-live="polite">
+          <span class="cam-indicator" aria-hidden="true"></span>
+          <span class="cam-status-text" id="camStatusText">Camera Off</span>
+        </div>
+
+        <button type="button" class="cta-camera-btn" id="camToggleBtn" title="Enable local camera with consent">
+          <svg class="cta-icon cta-icon-camera" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="3" y="6.5" width="13.5" height="11" rx="2.6" stroke="currentColor" stroke-width="1.9" />
+            <path d="M16.5 10.2L21 7.6V16.4L16.5 13.8V10.2Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" />
+          </svg>
+          <svg class="cta-icon cta-icon-stop" width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.9" />
+            <rect x="9" y="9" width="6" height="6" rx="1.2" fill="currentColor" />
+          </svg>
+          <span id="camToggleLabel">Enable Camera</span>
+        </button>
+
+        <button type="button" class="top-new-sprint-btn" id="topNewSprintBtn" hidden>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M5 12H19M13.5 6.5L19 12L13.5 17.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>New Sprint</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Upper-Right Circular Alignment Ring / Corner Mirror (zero runway overlap) -->
+    <aside class="mirror-pip" id="mirrorPip" aria-label="Local camera alignment ring" hidden>
+      <div class="mirror-pip-frame" data-ring="muted" id="mirrorPipFrame">
+        <img class="mirror-pip-img" id="mirrorPipImg" alt="Mirrored local camera alignment preview" hidden />
+        <canvas class="mirror-pip-placeholder" id="mirrorPipPlaceholder" width="128" height="128" aria-hidden="true"></canvas>
+        <svg class="pip-ring-overlay" viewBox="0 0 128 128" fill="none" aria-hidden="true">
+          <circle cx="64" cy="64" r="56" stroke="currentColor" stroke-width="1.5" stroke-dasharray="4 4" opacity="0.65" />
+          <ellipse cx="64" cy="54" rx="22" ry="28" stroke="currentColor" stroke-width="1.25" opacity="0.55" />
+        </svg>
+        <button type="button" class="pip-close-btn" id="pipCloseBtn" title="Hide camera mirror preview" aria-label="Hide camera mirror preview">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M6 6L18 18M18 6L6 18" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+      <div class="mirror-pip-caption">
+        <span class="pip-status-dot" id="pipStatusDot" aria-hidden="true"></span>
+        <span class="pip-status-text" id="pipStatusText">Hold steady</span>
+      </div>
+    </aside>
+
+    <!-- Subtle Show Mirror restore pill in upper-right margin when user hides mirror -->
+    <button
+      type="button"
+      class="mirror-restore-btn"
+      id="pipToggleBtn"
+      aria-pressed="true"
+      title="Toggle corner camera alignment mirror"
+      hidden
+    >
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.8" />
+        <circle cx="12" cy="10" r="2.6" stroke="currentColor" stroke-width="1.7" />
+        <path d="M7.5 17.5C8.7 15.6 10.2 14.8 12 14.8C13.8 14.8 15.3 15.6 16.5 17.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+      </svg>
+      <span id="pipToggleLabel">Show Mirror</span>
+    </button>
+
+    <!-- ==================== MAIN GALLERY STAGE ==================== -->
+    <main class="studio-stage" id="stage">
+      <!-- ==================== STATE 1: EYE-LEVEL TYPING STUDIO ==================== -->
+      <section class="typing-stage" id="typingStage" aria-label="Interactive typing composure stage">
+        <div class="sprint-focus-column">
+          <!-- Guided Pre-Flight Framing & Baseline Lock Card -->
+          <div class="preflight-strip" id="preflightStrip" aria-live="polite" hidden>
+            <div class="preflight-lens-wrap">
+              <div class="preflight-lens" id="preflightLens" data-ring="muted">
+                <img class="preflight-img" id="preflightMirrorImg" alt="Pre-flight local camera framing preview" hidden />
+                <canvas class="preflight-placeholder" id="preflightPlaceholder" width="108" height="108" aria-hidden="true"></canvas>
+                <svg class="preflight-silhouette" viewBox="0 0 108 108" fill="none" aria-hidden="true">
+                  <ellipse cx="54" cy="43" rx="18" ry="23" stroke="currentColor" stroke-width="1.35" stroke-dasharray="4 3" />
+                  <path d="M22 98C28 80 40 73 54 73C68 73 80 80 86 98" stroke="currentColor" stroke-width="1.25" stroke-opacity="0.7" />
+                </svg>
+              </div>
+              <span class="preflight-fps-tag" id="preflightFpsTag">-- fps</span>
+            </div>
+
+            <div class="preflight-body">
+              <div class="preflight-head">
+                <span class="preflight-title" id="preflightTitle">Pre-flight alignment &amp; baseline lock</span>
+                <span class="preflight-framing-hint" id="preflightFramingHint">Hold steady in soft front light</span>
+              </div>
+
+              <div class="preflight-meters" id="warmupPills">
+                <div class="preflight-meter">
+                  <div class="preflight-meter-row">
+                    <span class="warmup-pill" id="pulseWarmupPill">Pulse 0s / 12s</span>
+                    <span class="meter-note" id="pulseLockNote">Resting base</span>
+                  </div>
+                  <div class="meter-track"><div class="meter-fill" id="pulseWarmupBar" style="transform: scaleX(0)"></div></div>
+                </div>
+
+                <div class="preflight-meter">
+                  <div class="preflight-meter-row">
+                    <span class="warmup-pill" id="breathWarmupPill">Breath 0s / 30s</span>
+                    <span class="meter-note" id="breathLockNote">Chest trace</span>
+                  </div>
+                  <div class="meter-track"><div class="meter-fill" id="breathWarmupBar" style="transform: scaleX(0)"></div></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="preflight-actions">
+              <button type="button" class="preflight-skip-btn" id="skipCalibrationBtn">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M5 12H18M13 7L18 12L13 17" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>Type now (skip calibration)</span>
+              </button>
+              <span class="preflight-budget-note" id="sessionBudgetNote">Zero estimates shown before lock</span>
+            </div>
+          </div>
+
+          <!-- Focused Composure Drill Banner (only active during Attempt 2 Drill Rough Phrase) -->
+          <div class="drill-banner" id="drillBanner" hidden>
+            <div class="drill-banner-left">
+              <span class="drill-pace-dot" id="drillPaceDot" aria-hidden="true"></span>
+              <span class="drill-banner-label" id="drillBannerLabel">
+                COMPOSURE DRILL · ATTEMPT 2 — Keep breath smooth through this rough phrase
+              </span>
+            </div>
+            <button type="button" class="quiet-text-btn" id="exitDrillBtn">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M6 6L18 18M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+              </svg>
+              <span>Exit drill</span>
+            </button>
+          </div>
+
+          <!-- Warm Elevated Studio Typing Card -->
+          <div class="studio-card">
+            <!-- Single-Line Telemetry Whisper Directly Above Passage -->
+            <div class="telemetry-whisper" id="topWhisper" aria-live="polite">
+              <div class="whisper-metrics">
+                <span class="whisper-item" id="wpmCluster"><strong id="liveWpm">0</strong> <span class="whisper-unit">WPM</span></span>
+                <span class="whisper-zen-tag" id="zenModeTag" hidden>Zen · Untimed</span>
+                <span class="whisper-sep" aria-hidden="true">·</span>
+                <span class="whisper-item"><strong id="liveAcc">100.0%</strong> <span class="whisper-unit">acc</span></span>
+                <span class="whisper-sep" aria-hidden="true">·</span>
+                <span class="whisper-item whisper-pulse" id="signalPulse">
+                  <span class="whisper-unit">Pulse</span> <strong id="pulseDeltaVal">--</strong> <span class="whisper-unit">bpm</span>
+                </span>
+                <span class="whisper-extra" id="signalBreath" hidden>
+                  <span class="whisper-sep" aria-hidden="true">·</span>
+                  <strong id="breathStateVal">--</strong> <span class="whisper-unit" id="breathStateUnit">br/m</span>
+                </span>
+                <span class="whisper-extra" id="signalBlink" hidden>
+                  <span class="whisper-sep" aria-hidden="true">·</span>
+                  <strong id="blinkRateVal">--</strong> <span class="whisper-unit">blinks/m</span>
+                </span>
+              </div>
+
+              <div class="whisper-cue">
+                <span class="sightline-dot" id="sightlineDot" aria-hidden="true"></span>
+                <span class="flow-badge" id="flowBadge">
+                  <span id="flowBadgeText">Keyboard-only · ready</span>
+                </span>
+              </div>
+            </div>
+
+            <!-- Whisper-Thin Sprint Progress Thread (GPU scaleX) -->
+            <div class="progress-rail" aria-hidden="true">
+              <div class="progress-fill" id="progressFill" style="transform: scaleX(0)"></div>
+            </div>
+
+            <!-- Editorial Monospace Typing Runway -->
+            <div
+              class="typing-runway"
+              id="typingRunway"
+              tabindex="0"
+              role="textbox"
+              aria-label="Type the passage shown. Press Alt+N for next passage or Alt+R to reset."
+              aria-multiline="true"
+            >
+              <div class="caret-halo" id="caretHalo" aria-hidden="true"></div>
+              <div class="smooth-caret" id="smoothCaret" aria-hidden="true"></div>
+              <div class="runway-text" id="runwayText"></div>
+            </div>
+
+            <!-- Sub-Runway Context Line + Tactile Secondary Pill Controls -->
+            <div class="runway-subcue" id="runwaySubcue">
+              <div class="subcue-left">
+                <span class="subcue-dash" aria-hidden="true">—</span>
+                <span class="subcue-message" id="subcueText">Type to begin · Enable Camera anytime for live breath &amp; pulse cadence</span>
+              </div>
+
+              <div class="subcue-right">
+                <span class="runway-meta-clock" id="sprintClockMeta">00:00.0 · 0 / 0 chars</span>
+                <button type="button" class="exhale-action-btn" id="keyboardExhaleBtn" hidden>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path d="M4 12C7 9.5 10 9.5 13 12C15.5 14 18 14 20 12" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+                    <path d="M5 16.5C8 14.5 11 14.5 14 16.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                  </svg>
+                  <span>Exhale fallback</span>
+                  <kbd>Shift+Space</kbd>
+                </button>
+                <button type="button" class="quiet-text-btn" id="nextPassageBtn" title="Next curated passage (Alt+N)">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path d="M6 12H18M13 7L18 12L13 17" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span>Next</span>
+                  <kbd>Alt+N</kbd>
+                </button>
+                <button type="button" class="quiet-text-btn" id="restartSprintBtn" title="Reset sprint (Alt+R)">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path d="M4.5 12A7.5 7.5 0 1 1 6.7 17.3M4.5 12V7.5M4.5 12H9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span>Restart</span>
+                  <kbd>Alt+R</kbd>
+                </button>
+              </div>
+            </div>
+
+            <!-- Quiet Passage & Sightline Metadata Row -->
+            <div class="subcue-detail-row">
+              <span class="passage-caption" id="passageCaption">Prose · Quiet Rhythm (1/10)</span>
+              <span class="sightline-text" id="sightlineText">Keyboard-only mode · Camera off</span>
+            </div>
+          </div>
+
+          <!-- Elevated Breath & Cadence Horizon Instrument -->
+          <div class="horizon-zone horizon-card" aria-label="Live breath and keystroke cadence horizon">
+            <div class="horizon-header">
+              <span class="horizon-kicker">BREATH &amp; CADENCE HORIZON</span>
+              <div class="horizon-legend" id="horizonLegend" aria-hidden="true">
+                <span class="h-leg"><i class="h-line h-line-calm"></i>Calm flow</span>
+                <span class="h-leg" id="horizonHoldLegend"><i class="h-line h-line-hold"></i><span id="horizonHoldLegendText">Hold</span></span>
+                <span class="h-leg"><i class="h-tick"></i>Keystrokes</span>
+                <span class="h-leg"><i class="h-dot"></i>Blinks</span>
+              </div>
+            </div>
+            <div class="horizon-canvas-wrap">
+              <canvas id="breathHorizonCanvas" width="900" height="106"></canvas>
+            </div>
+            <span class="sr-only" id="horizonDetail">Camera off · enable local camera to stream live chest cadence</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== STATE 2: INTERACTIVE REPLAY CINEMA ==================== -->
+      <section class="replay-stage" id="replayStage" aria-label="Post-sprint composure replay" hidden>
+        <div class="replay-column">
+          <!-- Persistent teardown/camera error notice visible across Replay view -->
+          <div class="camera-error-banner" id="replayCameraError" role="alert" hidden>
+            <span class="camera-error-text" id="replayCameraErrorText"></span>
+            <button type="button" class="camera-error-retry-btn" id="replayRetryStopBtn">
+              Retry Stop <kbd>Esc</kbd>
+            </button>
+          </div>
+
+          <!-- Elevated Replay Cinema Surface Card -->
+          <div class="replay-hero-card">
+            <!-- Editorial Serif Verdict & Single-Line Telemetry Strip -->
+            <div class="replay-header">
+              <div class="replay-eyebrow" id="replayEyebrow">SPRINT REPLAY · KEYBOARD-ONLY</div>
+              <h1 class="replay-headline" id="replayHeadline">Sprint Composure Replay</h1>
+              <div class="replay-summary-strip">
+                <span class="replay-hero-wpm" id="replayHeroWpm">0 WPM</span>
+                <span class="whisper-sep" aria-hidden="true">·</span>
+                <div class="replay-hero-stats" id="replayHeroStats">
+                  <span>100.0% accuracy</span>
+                  <span class="stat-pipe" aria-hidden="true"></span>
+                  <span>0 breath-holds</span>
+                  <span class="stat-pipe" aria-hidden="true"></span>
+                  <span>0 typos</span>
+                </div>
+              </div>
+              <p class="replay-subline" id="replaySubline">
+                Complete a sprint to view recorded typing cadence and breath alignment.
+              </p>
+            </div>
+
+            <!-- Interactive Cinema Transport (Circular 48px Play/Pause Disc + Synced Phrase) -->
+            <div class="replay-transport-bar">
+              <div class="transport-left">
+                <button
+                  type="button"
+                  class="transport-play-btn"
+                  id="replayPlayBtn"
+                  title="Play or pause replay (Space)"
+                  aria-label="Play replay (Space)"
+                  aria-pressed="false"
+                >
+                  <svg class="play-icon" id="replayPlayIcon" width="18" height="18" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+                    <path d="M2.5 1.8L10.2 6L2.5 10.2V1.8Z" />
+                  </svg>
+                  <span class="sr-only" id="replayPlayLabel">Play</span>
+                </button>
+
+                <div class="transport-speed" role="group" aria-label="Replay playback speed">
+                  <button type="button" class="speed-btn is-active" id="replaySpeed1x" data-speed="1">1×</button>
+                  <button type="button" class="speed-btn" id="replaySpeed2x" data-speed="2">2×</button>
+                </div>
+
+                <div class="transport-telemetry-pill">
+                  <span class="transport-clock" id="replayClock">00:00.0 / 00:00.0</span>
+
+                  <div class="replay-scrub-readout" id="replayScrubReadout">
+                    <span class="scrub-time">0.0s</span>
+                    <span class="whisper-sep" aria-hidden="true">·</span>
+                    <span>-- wpm</span>
+                    <span class="whisper-sep" aria-hidden="true">·</span>
+                    <span>-- bpm</span>
+                    <span class="whisper-sep" aria-hidden="true">·</span>
+                    <span>--</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="replay-phrase-live" id="replayPhrasePreview" aria-live="off"></div>
+            </div>
+
+            <!-- 3-Lane Borderless Synced SVG Timeline + Interactive Playhead -->
+            <div class="replay-timeline-shell">
+              <div
+                class="replay-canvas-wrap"
+                id="replayCanvasWrap"
+                tabindex="0"
+                role="slider"
+                aria-label="Session replay timeline scrubber. Use left and right arrows to scrub or Space to play."
+                aria-valuemin="0"
+                aria-valuemax="60"
+                aria-valuenow="0"
+              >
+                <svg class="replay-svg" id="replaySvg" viewBox="0 0 1120 278" preserveAspectRatio="xMidYMid meet"></svg>
+                <div class="replay-scrubber-line" id="replayScrubberLine" aria-hidden="true">
+                  <span class="replay-scrubber-dot" id="replayScrubberDot"></span>
+                </div>
+                <canvas id="replayCanvas" class="sr-only-canvas" width="1120" height="278" aria-hidden="true"></canvas>
+              </div>
+            </div>
+          </div>
+
+          <!-- Elevated Replay Summary & Composure Drill Card -->
+          <div class="replay-summary-card">
+            <div class="replay-bottom-split">
+              <div class="replay-drill-col">
+                <div class="drill-kicker" id="drillKicker">FOCUSED COMPOSURE DRILL</div>
+                <div class="drill-phrase-quote" id="drillPhraseQuote">Complete a sprint with typos or breath-holds to isolate a rough phrase.</div>
+                <div class="replay-actions-row">
+                  <button type="button" class="btn-primary-studio" id="drillPhraseBtn" hidden>
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <circle cx="12" cy="12" r="7.5" stroke="currentColor" stroke-width="1.9" />
+                      <circle cx="12" cy="12" r="2.5" fill="currentColor" />
+                      <path d="M12 2.5V5M12 19V21.5M2.5 12H5M19 12H21.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+                    </svg>
+                    <span>Drill Rough Phrase</span>
+                  </button>
+                  <button type="button" class="btn-primary-studio" id="replayNewSprintBtn">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="M5 12H19M13.5 6.5L19 12L13.5 17.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <span>Start Next Sprint</span>
+                  </button>
+                  <button type="button" class="btn-secondary-studio" id="exportJsonBtn">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="M12 4.5V15.5M12 15.5L7.5 11M12 15.5L16.5 11M5 19.5H19" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <span>Export Session JSON</span>
+                  </button>
+                  <button type="button" class="btn-tonal-pill" id="clearSessionBtn">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="M4.5 7H19.5M9.5 7V5.2C9.5 4.5 10 4 10.7 4H13.3C14 4 14.5 4.5 14.5 5.2V7M7 7L8 18.6C8.1 19.4 8.7 20 9.5 20H14.5C15.3 20 15.9 19.4 16 18.6L17 7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <span>Clear Session Data</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="replay-delta-col">
+                <!-- Attempt 1 vs Attempt 2 Delta (shown when a Drill Retry completes) -->
+                <div class="attempt-delta-panel" id="attemptDeltaPanel" hidden>
+                  <div class="drill-kicker">ATTEMPT 1 VS ATTEMPT 2 DELTA</div>
+                  <div class="delta-grid" id="attemptDeltaGrid"></div>
+                </div>
+
+                <!-- Quiet 3-Column Observations -->
+                <div class="replay-insights" id="replayInsights">
+                  <div class="insight-col">
+                    <span class="insight-term">Timing Sequence</span>
+                    <p class="insight-body" id="insightTiming">
+                      Timing alignment appears once a sprint completes.
+                    </p>
+                  </div>
+                  <div class="insight-col">
+                    <span class="insight-term">Exhale Reset</span>
+                    <p class="insight-body" id="insightExhale">
+                      Exhale recovery summary appears when local camera capture is active.
+                    </p>
+                  </div>
+                  <div class="insight-col">
+                    <span class="insight-term">Visual Comfort</span>
+                    <p class="insight-body" id="insightBlink">
+                      Blink cadence summary appears when local camera capture is active.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 5-Sprint In-Memory RAM History Rail (0 saved to disk, purged by Clear Session Data) -->
+          <div class="ram-history-rail" id="ramHistoryRail" aria-label="In-memory sprint history" hidden>
+            <span class="ram-kicker" id="ramHistoryCount">RAM HISTORY · 0/5</span>
+            <div class="ram-chips" id="ramHistoryChips"></div>
+            <span class="ram-note">RAM only · 0 saved to disk · Esc stops camera</span>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ==================== QUIET STUDIO FOOTER ==================== -->
+    <footer class="bottom-dock" role="contentinfo">
+      <p class="scope-whisper">
+        Local camera only · zero audio · SDK telemetry off · non-medical cadence studio
+      </p>
+
+      <div class="footer-controls">
+        <button
+          type="button"
+          class="footer-audio-btn"
+          id="audioToggleBtn"
+          aria-pressed="true"
+          title="Toggle subtle tactile Web Audio key &amp; exhale cues"
+        >
+          <svg class="audio-icon" id="audioIconOn" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M11 5L6 9H3V15H6L11 19V5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+            <path d="M15.5 8.5C16.8 9.8 16.8 14.2 15.5 15.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            <path d="M18.5 6C21 8.5 21 15.5 18.5 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <svg class="audio-icon" id="audioIconOff" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true" hidden>
+            <path d="M11 5L6 9H3V15H6L11 19V5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+            <path d="M16 9L21 15M21 9L16 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <span id="audioLabel">Sound</span>
+        </button>
+
+        <button type="button" class="footer-link-btn" id="footerExportBtn">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 4.5V15.5M12 15.5L7.5 11M12 15.5L16.5 11M5 19.5H19" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Export JSON</span>
+        </button>
+
+        <button type="button" class="footer-link-btn" id="footerClearBtn">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M4.5 7H19.5M9.5 7V5.2C9.5 4.5 10 4 10.7 4H13.3C14 4 14.5 4.5 14.5 5.2V7M7 7L8 18.6C8.1 19.4 8.7 20 9.5 20H14.5C15.3 20 15.9 19.4 16 18.6L17 7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Clear Session Data</span>
+        </button>
+
+        <span class="shortcut-whisper footer-hide-sm" aria-hidden="true">Alt+N next · Alt+R restart · Esc camera off</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- ==================== NATIVE <dialog> 1: CAMERA CONSENT GATE ==================== -->
+  <dialog class="studio-dialog consent-dialog" id="consentDialog" aria-labelledby="consentTitle">
+    <div class="dialog-sheet">
+      <div class="dialog-drag-handle" aria-hidden="true"></div>
+      <div class="dialog-head">
+        <div class="dialog-head-title">
+          <h1 class="dialog-title" id="consentTitle">Camera Session Consent</h1>
+          <span class="preview-badge" id="consentPreviewBadge" hidden>Sample Preview (Offline)</span>
+        </div>
+        <button type="button" class="dialog-close" id="closeConsentBtn" aria-label="Close consent dialog">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M6 6L18 18M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+
+      <p class="dialog-lead">
+        KeyCadence runs SmartSpectra locally on your webcam to pair typing cadence with your personal resting baseline. Camera hardware stays off until you explicitly opt in.
+      </p>
+
+      <ul class="consent-list">
+        <li>
+          <span class="consent-icon-disc" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+              <rect x="3" y="6" width="18" height="12" rx="2.5" stroke="currentColor" stroke-width="1.7" />
+              <circle cx="12" cy="12" r="2.5" stroke="currentColor" stroke-width="1.7" />
+            </svg>
+          </span>
+          <div>
+            <strong>Local video processing only</strong>
+            <span>Frames stay in transient RAM; zero video, photos, or typed text are written to disk or uploaded.</span>
+          </div>
+        </li>
+        <li>
+          <span class="consent-icon-disc" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+              <path d="M9 5C9 3.9 9.9 3 11 3H13C14.1 3 15 3.9 15 5V11C15 12.1 14.1 13 13 13H11C9.9 13 9 12.1 9 11V5Z" stroke="currentColor" stroke-width="1.7" />
+              <path d="M4 4L20 20" stroke="var(--gold)" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+          </span>
+          <div>
+            <strong>Video-only · zero microphone</strong>
+            <span>Audio capture is never requested or enabled.</span>
+          </div>
+        </li>
+        <li>
+          <span class="consent-icon-disc" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+              <path d="M12 3L4 6.5V11.8C4 16.5 7.4 20.5 12 21.5C16.6 20.5 20 16.5 20 11.8V6.5L12 3Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+              <path d="M9 12L11 14L15 10" stroke="var(--calm-accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <div>
+            <strong>SDK telemetry off · Presage auth on start</strong>
+            <span>SDK telemetry is disabled — video stays local; your server-side API key authenticates Presage session credits on start.</span>
+          </div>
+        </li>
+        <li>
+          <span class="consent-icon-disc" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+              <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.7" />
+              <rect x="9.2" y="9.2" width="5.6" height="5.6" rx="1.1" fill="currentColor" />
+            </svg>
+          </span>
+          <div>
+            <strong>One-click stop (Esc) &amp; data control</strong>
+            <span>Press <code>Esc</code> or click <em>Stop Camera</em> anytime for bounded hardware release; <em>Clear Session Data</em> purges RAM &amp; browser buffers (downloaded JSON copies remain on disk until deleted).</span>
+          </div>
+        </li>
+      </ul>
+
+      <label class="consent-checkbox">
+        <input type="checkbox" id="consentCheck" autofocus />
+        <span>I consent to local camera capture for this session and understand I can press Esc or click Stop Camera anytime.</span>
+      </label>
+
+      <div class="camera-error-banner consent-error-banner" id="consentCameraError" role="alert" hidden>
+        <span class="camera-error-text" id="consentCameraErrorText"></span>
+      </div>
+
+      <div class="dialog-actions">
+        <button type="button" class="btn-primary-studio" id="confirmCameraBtn" disabled>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="3" y="6.5" width="13.5" height="11" rx="2.6" stroke="currentColor" stroke-width="1.9" />
+            <path d="M16.5 10.2L21 7.6V16.4L16.5 13.8V10.2Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" />
+          </svg>
+          <span id="confirmCameraLabel">Start Camera Session</span>
+        </button>
+        <button type="button" class="btn-danger-studio" id="modalStopCameraBtn" hidden>
+          Stop Camera <kbd>Esc</kbd>
+        </button>
+        <button type="button" class="btn-secondary-studio" id="keyboardOnlyBtn">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="3" y="6.5" width="18" height="11" rx="2.4" stroke="currentColor" stroke-width="1.8" />
+            <path d="M7 10.5H8.5M11.2 10.5H12.8M15.5 10.5H17M8.5 14H15.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <span>Continue Without Camera</span>
+        </button>
+      </div>
+
+      <p class="dialog-scope">
+        Non-medical cadence studio · general desktop typing craft &amp; comfort tool.
+      </p>
+    </div>
+  </dialog>
+
+  <!-- ==================== NATIVE <dialog> 2: CUSTOM PASTE MODAL (RAM ONLY) ==================== -->
+  <dialog class="studio-dialog custom-dialog" id="customPasteDialog" closedby="any" aria-labelledby="customPasteTitle">
+    <div class="dialog-sheet">
+      <div class="dialog-drag-handle" aria-hidden="true"></div>
+      <div class="dialog-head">
+        <div class="dialog-head-title">
+          <h1 class="dialog-title" id="customPasteTitle">Paste Custom Text or Code</h1>
+        </div>
+        <button type="button" class="dialog-close" id="closeCustomBtn" aria-label="Close custom paste dialog">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M6 6L18 18M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+
+      <p class="dialog-lead">
+        Paste any paragraph, pull-request snippet, or speech draft to practice locally. Text stays strictly in transient browser RAM (<code>rawTextStored: false</code>) and is never saved or transmitted.
+      </p>
+
+      <div class="custom-format-row" role="group" aria-label="Custom text formatting">
+        <button type="button" class="custom-fmt-btn is-active" id="customFmtProse" data-custom-fmt="prose">Prose flow</button>
+        <button type="button" class="custom-fmt-btn" id="customFmtCode" data-custom-fmt="code">Preserve code lines</button>
+      </div>
+
+      <textarea
+        class="custom-textarea"
+        id="customTextInput"
+        rows="6"
+        maxlength="1200"
+        placeholder="Paste 1–6 lines of prose or code here…"
+        aria-label="Custom typing passage text"
+      ></textarea>
+
+      <div class="custom-meta-row">
+        <span id="customCharCount">0 / 1200 chars</span>
+        <span>RAM only · cleared on Restart or Clear Session Data</span>
+      </div>
+
+      <div class="dialog-actions">
+        <button type="button" class="btn-primary-studio" id="applyCustomBtn" disabled>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M5 12H19M13.5 6.5L19 12L13.5 17.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Start Typing Custom Text</span>
+        </button>
+        <button type="button" class="btn-secondary-studio" id="cancelCustomBtn">
+          Cancel
+        </button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Ephemeral Studio Toast -->
+  <div class="studio-toast" id="studioToast" role="status" aria-live="polite" hidden></div>
+
+  <script src="./passages.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
