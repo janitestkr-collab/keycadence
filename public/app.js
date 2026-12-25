@@ -512,6 +512,26 @@
     const finalAcc = +Math.max(0, ((totalKeystrokes - typoCount) / totalKeystrokes) * 100).toFixed(1);
     const finalWpm = Math.round((expectedChars / 5) / Math.max(0.01, durationSec / 60));
 
+    let hasImpossibleTimestampBurst = false;
+    if (spanEvents.length >= 4) {
+      for (let i = 0; i <= spanEvents.length - 4; i++) {
+        if (spanEvents[i + 3].t - spanEvents[i].t <= 0.02) {
+          hasImpossibleTimestampBurst = true;
+          break;
+        }
+      }
+    }
+    const hasMultiCharEvents =
+      Boolean(attemptModel.hasMultiCharBurst) || spanEvents.some((ev) => Boolean(ev && ev.multiChar));
+    const speedWithheld = Boolean(
+      hasMultiCharEvents || hasImpossibleTimestampBurst || (expectedChars >= 6 && finalWpm > 250)
+    );
+    const speedWithheldReason = speedWithheld
+      ? hasMultiCharEvents
+        ? 'Multi-char input detected — speed/time comparison withheld'
+        : 'Impossible input burst detected — speed/time comparison withheld'
+      : null;
+
     const holdZones = Array.isArray(attemptModel.holdZones)
       ? attemptModel.holdZones.filter(
           (z) =>
@@ -572,6 +592,8 @@
       typos: spanTypos,
       finalWpm,
       finalAcc,
+      speedWithheld,
+      speedWithheldReason,
       cameraUsed,
       holdZones,
       breathValidCoverageSec,
@@ -700,17 +722,31 @@
     const holds1 = Array.isArray(base1.holdZones) ? base1.holdZones.length : 0;
     const holds2 = Array.isArray(base2.holdZones) ? base2.holdZones.length : 0;
 
+    const speedWithheld = Boolean(
+      base1.speedWithheld ||
+        base2.speedWithheld ||
+        base1.hasMultiCharBurst ||
+        base2.hasMultiCharBurst
+    );
+    const speedWithheldReason = speedWithheld
+      ? base1.speedWithheldReason ||
+        base2.speedWithheldReason ||
+        'Multi-char input detected — speed/time comparison withheld'
+      : null;
+
     return {
       comparable: true,
       status: 'complete',
       sameSpan,
       spanRange,
+      speedWithheld,
+      speedWithheldReason,
       duration:
-        dur1 !== null && dur2 !== null
+        !speedWithheld && dur1 !== null && dur2 !== null
           ? { from: dur1, to: dur2, delta: +(dur2 - dur1).toFixed(2) }
           : null,
       typos: { from: typos1, to: typos2, delta: typos2 - typos1 },
-      speed: { from: wpm1, to: wpm2, delta: wpm2 - wpm1 },
+      speed: !speedWithheld ? { from: wpm1, to: wpm2, delta: wpm2 - wpm1 } : null,
       accuracy: { from: acc1, to: acc2, delta: +(acc2 - acc1).toFixed(1) },
       peakPulseDelta: hasPulse
         ? {
@@ -1471,6 +1507,10 @@
       langLabel: typ.langLabel || modeLabel,
       passageText: typeof typ.passageText === 'string' ? typ.passageText : '',
       keyTimeline: Array.isArray(typ.keyTimeline) ? typ.keyTimeline : [],
+      hasMultiCharBurst: Boolean(
+        typ.hasMultiCharBurst ||
+          (Array.isArray(typ.keyTimeline) && typ.keyTimeline.some((ev) => Boolean(ev && ev.multiChar)))
+      ),
       cameraUsed,
       fps: typeof exp.sdkTelemetry?.sustainedFps === 'number'
         ? Math.round(exp.sdkTelemetry.sustainedFps)
@@ -1862,7 +1902,7 @@
         baseline: null,
         verification: null,
         deltaPct: null,
-        summaryText: `Incomplete unseen verification span (${completionInfo.completedChars || 0}/${completionInfo.expectedChars || 0} chars) — finish the full line to compare against baseline.`,
+        summaryText: `Incomplete separate check line (${completionInfo.completedChars || 0}/${completionInfo.expectedChars || 0} chars) — finish the full line to compare against baseline.`,
       };
     }
 
@@ -1871,7 +1911,11 @@
     const verOpp = Math.max(0, Number(verificationRunStats && verificationRunStats.opportunities) || 0);
     const verTyp = Math.max(0, Math.min(verOpp, Number(verificationRunStats && verificationRunStats.typos) || 0));
 
-    if (baseOpp < 1 || verOpp < 1) {
+    if (
+      baseOpp < MIN_RECOMMEND_OPPORTUNITIES ||
+      baseTyp < MIN_RECOMMEND_TYPOS ||
+      verOpp < MIN_RECOMMEND_OPPORTUNITIES
+    ) {
       return {
         comparable: false,
         status: 'insufficient_sample',
@@ -1879,10 +1923,18 @@
         label: meta.label,
         outcome: 'unmeasured',
         outcomeLabel: 'Insufficient sample',
-        baseline: { opportunities: baseOpp, typos: baseTyp, errorRatePct: 0 },
-        verification: { opportunities: verOpp, typos: verTyp, errorRatePct: 0 },
+        baseline: {
+          opportunities: baseOpp,
+          typos: baseTyp,
+          errorRatePct: baseOpp > 0 ? +((baseTyp / baseOpp) * 100).toFixed(1) : 0,
+        },
+        verification: {
+          opportunities: verOpp,
+          typos: verTyp,
+          errorRatePct: verOpp > 0 ? +((verTyp / verOpp) * 100).toFixed(1) : 0,
+        },
         deltaPct: null,
-        summaryText: `${meta.label} comparison unavailable — insufficient opportunities.`,
+        summaryText: `${meta.label} comparison withheld — requires baseline >=${MIN_RECOMMEND_OPPORTUNITIES} opps & >=${MIN_RECOMMEND_TYPOS} typos and check line >=${MIN_RECOMMEND_OPPORTUNITIES} opps.`,
       };
     }
 
@@ -2481,7 +2533,10 @@
     drillSpan: null,
     drillBaselineAttempt: null,
     lastAttemptDelta: null,
+    samplePreviewActive: Boolean(previewMode),
     localInteractiveSession: false,
+    clearEpoch: 0,
+    sprintMultiCharInput: false,
     rafRunning: false,
     mobileControlsOpen: false,
     lastBeforeInputAt: 0,
@@ -2489,6 +2544,8 @@
 
     // Personal Syntax Weakness Profile & Return-Tomorrow Drill (RAM only)
     weaknessProfile: createEmptyPatternProfile(),
+    sessionBaselineProfile: createEmptyPatternProfile(),
+    drillPracticeProfile: createEmptyPatternProfile(),
     importedPatternBaseline: null,
     seenPassageTexts: new Set(),
     weaknessDrillSession: null,
@@ -2923,7 +2980,51 @@
     }
   }
 
+  function syncPreviewBadges() {
+    const showBadge = Boolean(previewMode && app.samplePreviewActive);
+    if (dom.previewBadge) dom.previewBadge.hidden = !showBadge;
+    if (dom.consentPreviewBadge) dom.consentPreviewBadge.hidden = !showBadge;
+  }
+
+  function exitSamplePreviewMode() {
+    if (!previewMode || !app.samplePreviewActive) return;
+    app.samplePreviewActive = false;
+    app.localInteractiveSession = true;
+    app.previewElapsedSec = null;
+    app.cameraState = 'off';
+    app.cameraOn = false;
+    app.baselineBpm = null;
+    app.pulseDelta = null;
+    app.breathRate = null;
+    app.breathHoldSec = 0;
+    app.blinkRate = null;
+    app.calibration.isCalibrating = false;
+    app.calibration.pulseStable = false;
+    app.calibration.breathStable = false;
+    app.calibration.breathRateStable = false;
+    app.calibration.blinkStable = false;
+    app.framing = {
+      status: 'off',
+      ringTone: 'muted',
+      label: 'Keyboard-only mode · Camera off',
+      shortLabel: 'Camera off',
+    };
+    if (app.replayModel && app.replayModel.isPreview) {
+      app.replayModel = null;
+    }
+    syncPreviewBadges();
+    startAnimationLoopIfNeeded();
+  }
+
+  function recomputeWeaknessProfile() {
+    app.weaknessProfile = mergePatternProfiles(
+      app.importedPatternBaseline,
+      app.sessionBaselineProfile
+    );
+  }
+
   function advanceToNextPassage() {
+    exitSamplePreviewMode();
     app.drillActive = false;
     app.drillText = '';
     const lib = getLibrary();
@@ -3238,7 +3339,7 @@
         const ws = app.weaknessDrillSession;
         if (ws.stepIndex >= 3) {
           dom.drillBannerLabel.textContent =
-            `UNSEEN VERIFICATION · ${ws.label.toUpperCase()} (${ws.symbols}) — Separate unseen line compared against baseline`;
+            `SEPARATE CHECK LINE · ${ws.label.toUpperCase()} (${ws.symbols}) — Separate check line compared against baseline`;
         } else {
           dom.drillBannerLabel.textContent =
             `SYNTAX DRILL · ${ws.label.toUpperCase()} (${ws.symbols}) · LINE ${ws.stepIndex + 1}/3 — Fresh targeted practice`;
@@ -3267,7 +3368,7 @@
     const text = getActiveText();
     const limitSec = getTimedLimitSec();
     const elapsedSec =
-      previewMode && !app.localInteractiveSession && typeof app.previewElapsedSec === 'number'
+      previewMode && app.samplePreviewActive && typeof app.previewElapsedSec === 'number'
         ? app.previewElapsedSec
         : app.sprintStartMs
           ? Math.max(0, (performance.now() - app.sprintStartMs) / 1000)
@@ -3359,7 +3460,7 @@
     updateCameraErrorSurfaces();
 
     if (dom.consentPreviewBadge) {
-      dom.consentPreviewBadge.hidden = !previewMode;
+      dom.consentPreviewBadge.hidden = !(previewMode && app.samplePreviewActive);
     }
 
     if (previewMode) {
@@ -3528,7 +3629,7 @@
         : typingStarted
           ? app.weaknessDrillSession
             ? app.weaknessDrillSession.stepIndex >= 3
-              ? 'Unseen verification in progress — finish the full line to compare against baseline'
+              ? 'Separate check line in progress — finish the full line to compare against baseline'
               : 'Targeted syntax drill in progress — finish the full line for clean rhythm'
             : app.drillActive
               ? 'Complete the full span for an exact before/after comparison · Alt+R to restart'
@@ -3809,6 +3910,7 @@
     app.sprintKeyTimeline = [];
     app.sprintCompleting = false;
     app.sprintFirstKeySent = false;
+    app.sprintMultiCharInput = false;
     app.replayModel = null;
     app.streakWords = 0;
     app.multiplier = 1.0;
@@ -3850,6 +3952,8 @@
   async function finishLiveSprint() {
     if (app.sprintCompleting) return;
     app.sprintCompleting = true;
+    const sprintEpoch = app.clearEpoch;
+    const sprintHadMultiChar = Boolean(app.sprintMultiCharInput);
     const wasDrill = app.drillActive;
     const completedDrillAttemptNum = app.drillAttemptNumber;
     const completedDrillSpan = app.drillSpan ? { ...app.drillSpan } : null;
@@ -3896,6 +4000,9 @@
       } catch (_) {
         syncErrorMessage = 'Local server unreachable during sprint completion';
       }
+      if (sprintEpoch !== app.clearEpoch) {
+        return;
+      }
       if (!exportData) {
         try {
           const res = await fetch('/api/session/export', { headers: ownerHeaders() });
@@ -3929,12 +4036,18 @@
       }
     }
 
+    // Discard delayed async completion if Clear Session Data ran while awaiting server response
+    if (sprintEpoch !== app.clearEpoch) {
+      return;
+    }
+
     const replayInputTyping = {
       ...typingData,
       ...(usedTypingFallback ? { cameraUsed: false, typingOnlyFallback: true } : {}),
       langLabel: app.activePassageLang,
       passageText: completedPassage,
       keyTimeline: [...app.sprintKeyTimeline],
+      hasMultiCharBurst: sprintHadMultiChar,
       fps: app.fps,
       breathRateBpm:
         !usedTypingFallback && app.calibration.breathRateStable && typeof app.breathRate === 'number'
@@ -3973,24 +4086,28 @@
         app.verificationResult = verRes;
         model.verificationResult = verRes;
         if (lineCompletion.valid) {
-          app.weaknessProfile = mergePatternProfiles(app.weaknessProfile, runSyntaxProfile);
+          // Keep drill & separate check attempts strictly isolated from baseline export totals
+          app.drillPracticeProfile = mergePatternProfiles(app.drillPracticeProfile, runSyntaxProfile);
           app.weaknessDrillSession = null;
-          verificationOutcomeToast = verRes ? `Unseen verification: ${verRes.outcomeLabel}` : 'Unseen verification complete';
+          verificationOutcomeToast = verRes
+            ? `Separate Check Line: ${verRes.outcomeLabel}`
+            : 'Separate Check Line complete';
         } else {
-          // Keep Step 4 ready so user can retry the unseen line to 100% completion
+          // Keep Step 4 ready so user can retry the separate check line to 100% completion
           app.weaknessDrillSession = { ...activeWeaknessDrill, stepIndex: 3 };
-          verificationOutcomeToast = 'Incomplete unseen line — finish 100% to compare against baseline';
+          verificationOutcomeToast = 'Incomplete separate check line — finish 100% to compare against baseline';
         }
       } else {
         if (lineCompletion.valid) {
-          app.weaknessProfile = mergePatternProfiles(app.weaknessProfile, runSyntaxProfile);
+          // Drill practice lines NEVER pollute baseline pattern export totals
+          app.drillPracticeProfile = mergePatternProfiles(app.drillPracticeProfile, runSyntaxProfile);
           app.weaknessDrillSession = {
             ...activeWeaknessDrill,
             stepIndex: activeWeaknessDrill.stepIndex + 1,
           };
           verificationOutcomeToast =
             activeWeaknessDrill.stepIndex === 2
-              ? 'Drill line 3/3 complete — ready for separate unseen verification line'
+              ? 'Drill line 3/3 complete — ready for Separate Check Line'
               : `Drill line ${activeWeaknessDrill.stepIndex + 1}/3 complete — continue to line ${activeWeaknessDrill.stepIndex + 2}/3`;
         } else {
           app.weaknessDrillSession = { ...activeWeaknessDrill };
@@ -4001,7 +4118,8 @@
       app.drillBaselineAttempt = null;
     } else {
       // Accumulate syntax opportunities & typos across completed normal / Custom / line sprints
-      app.weaknessProfile = mergePatternProfiles(app.weaknessProfile, runSyntaxProfile);
+      app.sessionBaselineProfile = mergePatternProfiles(app.sessionBaselineProfile, runSyntaxProfile);
+      recomputeWeaknessProfile();
 
       if (wasDrill && app.drillBaselineAttempt) {
         const computedDelta = computeAttemptDelta(app.drillBaselineAttempt, model, {
@@ -4362,10 +4480,13 @@
       app.ramHistory.length > 0 ||
         Boolean(app.customText) ||
         hasAnyWeaknessStats(app.weaknessProfile) ||
+        hasAnyWeaknessStats(app.drillPracticeProfile) ||
         app.importedPatternBaseline !== null ||
         app.drillBaselineAttempt !== null ||
         app.weaknessDrillSession !== null ||
         app.verificationResult !== null ||
+        app.sprintKeyTimeline.length > 0 ||
+        app.sprintTypos.length > 0 ||
         Boolean(app.replayModel && !app.replayModel.isPreview)
     );
   }
@@ -4419,6 +4540,7 @@
   }
 
   function purgeClientSessionBuffersAndDom() {
+    app.clearEpoch += 1;
     stopReplayPlayback();
     app.liveUpperTrace = [];
     app.calibratingPreviewTrace = [];
@@ -4427,6 +4549,23 @@
     app.liveKeystrokes = [];
     app.activeHoldStartSec = null;
     app.keyEvents = [];
+    app.activePassageText = '';
+    app.cursor = 0;
+    app.wrongSet.clear();
+    app.autoIndentSet.clear();
+    app.liveTypedCount = 0;
+    app.liveErrors = 0;
+    app.sprintStartMs = null;
+    app.sprintWpmSamples = [];
+    app.sprintTypos = [];
+    app.sprintKeyTimeline = [];
+    app.sprintCompleting = false;
+    app.sprintFirstKeySent = false;
+    app.sprintMultiCharInput = false;
+    app.streakWords = 0;
+    app.multiplier = 1.0;
+    app.wpm = 0;
+    app.acc = 100.0;
     app.replayModel = null;
     app.replayRenderedModel = null;
     app.ramHistory = [];
@@ -4442,6 +4581,8 @@
     app.customText = '';
     app.pasteHintText = '';
     app.weaknessProfile = createEmptyPatternProfile();
+    app.sessionBaselineProfile = createEmptyPatternProfile();
+    app.drillPracticeProfile = createEmptyPatternProfile();
     app.importedPatternBaseline = null;
     app.seenPassageTexts = new Set();
     app.weaknessDrillSession = null;
@@ -4458,6 +4599,8 @@
     app.blinkRate = null;
     app.hasLiveVideoFrame = false;
 
+    if (dom.runwayText) dom.runwayText.innerHTML = '';
+    if (dom.mobileInputBridge) dom.mobileInputBridge.value = '';
     if (dom.mirrorPipImg) {
       dom.mirrorPipImg.removeAttribute('src');
       dom.mirrorPipImg.hidden = true;
@@ -4490,10 +4633,27 @@
       dom.replaySubline.textContent = 'Complete a sprint to view recorded typing cadence and breath alignment.';
     }
     if (dom.replayPhrasePreview) dom.replayPhrasePreview.textContent = '';
+    if (dom.drillKicker) dom.drillKicker.textContent = 'FOCUSED COMPOSURE DRILL';
+    if (dom.drillPhraseQuote) {
+      dom.drillPhraseQuote.textContent =
+        'Complete a sprint with typos or breath-holds to isolate a rough phrase.';
+    }
     if (dom.attemptDeltaPanel) dom.attemptDeltaPanel.hidden = true;
+    if (dom.attemptDeltaGrid) dom.attemptDeltaGrid.innerHTML = '';
+    if (dom.attemptDeltaScopeNote) dom.attemptDeltaScopeNote.textContent = '';
     if (dom.weaknessCard) dom.weaknessCard.hidden = true;
-    if (dom.weaknessVerdictBox) dom.weaknessVerdictBox.hidden = true;
-    if (dom.dialogVerificationBox) dom.dialogVerificationBox.hidden = true;
+    if (dom.weaknessVerdictBox) {
+      dom.weaknessVerdictBox.hidden = true;
+      dom.weaknessVerdictBox.innerHTML = '';
+    }
+    if (dom.dialogVerificationBox) {
+      dom.dialogVerificationBox.hidden = true;
+      dom.dialogVerificationBox.innerHTML = '';
+    }
+    if (dom.dialogDrillPreview) {
+      dom.dialogDrillPreview.hidden = true;
+      dom.dialogDrillPreview.innerHTML = '';
+    }
     if (dom.patternErrorBanner) dom.patternErrorBanner.hidden = true;
     if (dom.replayPatternError) dom.replayPatternError.hidden = true;
     if (dom.ramHistoryRail) dom.ramHistoryRail.hidden = true;
@@ -4506,6 +4666,8 @@
         '<span class="scrub-time">0.0s</span><span class="whisper-sep" aria-hidden="true">·</span><span>-- wpm</span><span class="whisper-sep" aria-hidden="true">·</span><span>-- bpm</span><span class="whisper-sep" aria-hidden="true">·</span><span>--</span>';
     }
     if (dom.customTextInput) dom.customTextInput.value = '';
+    if (dom.customCharCount) dom.customCharCount.textContent = '0 / 1200 chars';
+    if (dom.applyCustomBtn) dom.applyCustomBtn.disabled = true;
     if (dom.patternFileInput) dom.patternFileInput.value = '';
   }
 
@@ -4517,6 +4679,8 @@
       }
       purgeClientSessionBuffersAndDom();
       app.localInteractiveSession = false;
+      app.samplePreviewActive = true;
+      syncPreviewBadges();
       if (previewMode === 'replay') {
         app.replayModel = buildPreviewReplayModel();
         app.scrubTimeSec = app.replayModel.initialScrubTimeSec;
@@ -4649,6 +4813,10 @@
       return;
     }
     const normalized = rawText.replace(/\r\n?/g, '\n');
+    const isMultiChar = normalized.length > 1;
+    if (isMultiChar) {
+      app.sprintMultiCharInput = true;
+    }
     for (const ch of normalized) {
       if (app.state === 'replay' || app.sprintCompleting) break;
       if (ch === '\n') {
@@ -4657,9 +4825,9 @@
       }
       const expected = getActiveText()[app.cursor];
       if (expected === '\n' && ch === ' ') {
-        recordCharacterInput('\n', true);
+        recordCharacterInput('\n', true, { multiChar: isMultiChar });
       } else {
-        recordCharacterInput(ch, false);
+        recordCharacterInput(ch, false, { multiChar: isMultiChar });
       }
     }
   }
@@ -4826,6 +4994,7 @@
 
     if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'r' || e.key === 'R')) {
       e.preventDefault();
+      exitSamplePreviewMode();
       resetFreshSprint();
       showToast('Fresh sprint ready');
       return;
@@ -4876,12 +5045,19 @@
     }
   }
 
-  function recordCharacterInput(typedChar, isNewlineAccept) {
+  function recordCharacterInput(typedChar, isNewlineAccept, inputMeta = null) {
     if (app.sprintCompleting) return;
+    if (previewMode && app.samplePreviewActive) {
+      exitSamplePreviewMode();
+    }
     const text = getActiveText();
     const expected = text[app.cursor];
     if (expected === undefined) return;
     app.pasteHintText = '';
+    const isMultiCharEvent = Boolean(inputMeta && inputMeta.multiChar);
+    if (isMultiCharEvent) {
+      app.sprintMultiCharInput = true;
+    }
 
     const nowPerf = performance.now();
     const isSprintStart = !app.sprintStartMs;
@@ -4927,7 +5103,12 @@
     }
     app.liveTypedCount += 1;
 
-    app.sprintKeyTimeline.push({ t: +elapsedSec.toFixed(2), cursor: charIndex, wrong: isWrong });
+    app.sprintKeyTimeline.push({
+      t: +elapsedSec.toFixed(2),
+      cursor: charIndex,
+      wrong: isWrong,
+      ...(isMultiCharEvent ? { multiChar: true } : {}),
+    });
 
     const elapsedMin = Math.max(0.05, elapsedSec / 60);
     if (app.liveTypedCount >= 3) {
@@ -5549,7 +5730,7 @@
      Interactive Session Replay (3-Lane Synced SVG + Playhead + Drill + RAM Rail)
      ======================================================================== */
   function getActiveReplayModel() {
-    if (previewMode === 'replay' && !app.localInteractiveSession) {
+    if (previewMode === 'replay' && app.samplePreviewActive) {
       if (!app.replayModel || !app.replayModel.isPreview) {
         app.replayModel = buildPreviewReplayModel();
         app.scrubTimeSec = app.replayModel.initialScrubTimeSec;
@@ -5803,7 +5984,6 @@
             delta.sameSpan && delta.spanRange ? formatSpanRangeLabel(delta.spanRange) : '';
         }
 
-        const speedSign = delta.speed.delta >= 0 ? '+' : '';
         const accSign = delta.accuracy.delta >= 0 ? '+' : '';
         const durCellHtml = delta.duration
           ? `<div class="delta-cell">
@@ -5812,6 +5992,20 @@
               <div class="delta-diff ${delta.duration.delta <= 0 ? 'is-good' : 'is-warn'}">${delta.duration.delta > 0 ? '+' : ''}${Number(delta.duration.delta).toFixed(1)}s</div>
             </div>`
           : '';
+        const speedCellHtml =
+          delta.speedWithheld || !delta.speed
+            ? `<div class="delta-cell">
+                <span class="delta-label">Speed &amp; Time</span>
+                <div class="delta-values is-neutral">Withheld</div>
+                <div class="delta-diff is-neutral">${escapeHtml(
+                  delta.speedWithheldReason || 'Multi-char input detected — speed/time comparison withheld'
+                )}</div>
+              </div>`
+            : `<div class="delta-cell">
+                <span class="delta-label">Speed &amp; Acc</span>
+                <div class="delta-values">${delta.speed.from} → <strong>${delta.speed.to}</strong> WPM</div>
+                <div class="delta-diff ${delta.speed.delta >= 0 && delta.accuracy.delta >= 0 ? 'is-good' : 'is-warn'}">${delta.speed.delta >= 0 ? '+' : ''}${delta.speed.delta} WPM · ${accSign}${delta.accuracy.delta}% acc</div>
+              </div>`;
         const typoDelta = delta.typos ? delta.typos.delta : 0;
         const typoCellHtml = delta.typos
           ? `<div class="delta-cell">
@@ -5846,11 +6040,7 @@
         dom.attemptDeltaGrid.innerHTML = `
           ${durCellHtml}
           ${typoCellHtml}
-          <div class="delta-cell">
-            <span class="delta-label">Speed &amp; Acc</span>
-            <div class="delta-values">${delta.speed.from} → <strong>${delta.speed.to}</strong> WPM</div>
-            <div class="delta-diff ${delta.speed.delta >= 0 && delta.accuracy.delta >= 0 ? 'is-good' : 'is-warn'}">${speedSign}${delta.speed.delta} WPM · ${accSign}${delta.accuracy.delta}% acc</div>
-          </div>
+          ${speedCellHtml}
           ${pulseCellHtml}
           <div class="delta-cell">
             <span class="delta-label">Breath Holds</span>
@@ -5865,7 +6055,7 @@
 
   function renderRamHistoryRail() {
     if (!dom.ramHistoryRail || !dom.ramHistoryChips || !dom.ramHistoryCount) return;
-    if ((previewMode && !app.localInteractiveSession) || app.ramHistory.length === 0) {
+    if ((previewMode && app.samplePreviewActive) || app.ramHistory.length === 0) {
       dom.ramHistoryRail.hidden = true;
       return;
     }
@@ -5902,10 +6092,7 @@
 
     // Starting from Sample Preview: NEVER inherit sample numbers — start a clean keyboard Attempt 1!
     if (currentModel.isPreview) {
-      app.localInteractiveSession = true;
-      app.previewElapsedSec = null;
-      app.cameraState = 'off';
-      app.cameraOn = false;
+      exitSamplePreviewMode();
       app.drillBaselineAttempt = null;
       app.drillActive = true;
       app.drillText = rough.text;
@@ -5918,7 +6105,6 @@
         isCode: Boolean(rough.isCode),
       };
       resetFreshSprint({ keepDrill: true });
-      startAnimationLoopIfNeeded();
       showToast('Clean keyboard Attempt 1 ready — zero sample metrics inherited');
       return;
     }
@@ -6048,8 +6234,8 @@
     if (ver.comparable === false) {
       return `
         <div class="weakness-verdict-head">
-          <span class="weakness-verdict-title">Unseen Verification · ${escapeHtml(ver.label)}</span>
-          <span class="weakness-verdict-badge">Incomplete span</span>
+          <span class="weakness-verdict-title">Separate Check Line · ${escapeHtml(ver.label)}</span>
+          <span class="weakness-verdict-badge">${escapeHtml(ver.outcomeLabel || 'Incomplete span')}</span>
         </div>
         <div class="weakness-verdict-detail">${escapeHtml(ver.summaryText)}</div>
       `;
@@ -6059,12 +6245,12 @@
     const sign = ver.deltaPct > 0 ? '+' : '';
     return `
       <div class="weakness-verdict-head">
-        <span class="weakness-verdict-title">Unseen Verification vs Baseline · ${escapeHtml(ver.label)}</span>
+        <span class="weakness-verdict-title">Separate Check Line vs Baseline · ${escapeHtml(ver.label)}</span>
         <span class="weakness-verdict-badge ${badgeCls}">${escapeHtml(ver.outcomeLabel)} (${sign}${ver.deltaPct.toFixed(1)} pts)</span>
       </div>
       <div class="weakness-verdict-detail">
         Baseline: ${ver.baseline.errorRatePct.toFixed(1)}% (${ver.baseline.typos}/${ver.baseline.opportunities}) →
-        Unseen line: <strong>${ver.verification.errorRatePct.toFixed(1)}% (${ver.verification.typos}/${ver.verification.opportunities})</strong>
+        Separate Check Line: <strong>${ver.verification.errorRatePct.toFixed(1)}% (${ver.verification.typos}/${ver.verification.opportunities})</strong>
       </div>
     `;
   }
@@ -6090,18 +6276,18 @@
 
     const recSummaryHtml = activeSession
       ? activeSession.stepIndex >= 3
-        ? `Drill complete (3/3) for <strong>${escapeHtml(activeSession.label)} (${escapeHtml(activeSession.symbols)})</strong> — run the separate unseen verification line to compare against baseline.`
+        ? `Drill complete (3/3) for <strong>${escapeHtml(activeSession.label)} (${escapeHtml(activeSession.symbols)})</strong> — run the Separate Check Line to compare against baseline.`
         : `Active <strong>${escapeHtml(activeSession.label)} (${escapeHtml(activeSession.symbols)})</strong> drill — Line ${activeSession.stepIndex}/3 complete. Continue to Line ${activeSession.stepIndex + 1}/3.`
       : evalRes.recommendedEntry
-        ? `Top weakness: <strong>${escapeHtml(evalRes.recommendedEntry.label)} (${escapeHtml(evalRes.recommendedEntry.symbols)})</strong> at ${evalRes.recommendedEntry.typos}/${evalRes.recommendedEntry.opportunities} (${evalRes.recommendedEntry.errorRatePct.toFixed(1)}%). Ready for 3 fresh drill lines + 1 unseen verification line.`
+        ? `Top weakness: <strong>${escapeHtml(evalRes.recommendedEntry.label)} (${escapeHtml(evalRes.recommendedEntry.symbols)})</strong> at ${evalRes.recommendedEntry.typos}/${evalRes.recommendedEntry.opportunities} (${evalRes.recommendedEntry.errorRatePct.toFixed(1)}%). Ready for 3 fresh drill lines + 1 Separate Check Line.`
         : escapeHtml(evalRes.withheldReason);
 
     const statusText = activeSession
       ? activeSession.stepIndex >= 3
-        ? 'Step 4/4 · Unseen check'
+        ? 'Step 4/4 · Separate Check Line'
         : `Step ${activeSession.stepIndex + 1}/4 · Drill`
       : ver && ver.comparable
-        ? `Unseen: ${ver.outcomeLabel}`
+        ? `Check Line: ${ver.outcomeLabel}`
         : evalRes.recommendedEntry
           ? `Focus: ${evalRes.recommendedEntry.label}`
           : 'Sample withheld';
@@ -6119,16 +6305,16 @@
 
     const drillBtnLabel = activeSession
       ? activeSession.stepIndex >= 3
-        ? 'Start Unseen Check (4/4)'
+        ? 'Start Separate Check Line (4/4)'
         : `Continue Drill (${activeSession.stepIndex + 1}/3)`
       : evalRes.recommendedEntry
-        ? `Drill ${evalRes.recommendedEntry.label} (3 + Unseen)`
+        ? `Drill ${evalRes.recommendedEntry.label} (3 + Check Line)`
         : 'Need >=3 opps & >=2 typos';
     const canStartDrill = Boolean(activeSession || evalRes.recommendedEntry);
 
     // 1. Replay Weakness Card (hidden on pure untouched offline preview)
     const showReplayCard = Boolean(
-      !(previewMode && !app.localInteractiveSession && !hasStats && !app.importedPatternBaseline && !ver && !app.patternErrorMsg) &&
+      !(previewMode && app.samplePreviewActive && !hasStats && !app.importedPatternBaseline && !ver && !app.patternErrorMsg) &&
         (hasStats || app.importedPatternBaseline || activeSession || ver || app.ramHistory.length > 0 || app.patternErrorMsg)
     );
     if (dom.weaknessCard) {
@@ -6184,7 +6370,7 @@
           dom.dialogDrillPreview.hidden = false;
           dom.dialogDrillPreview.innerHTML = [
             ...previewPack.drillLines.map((line) => `<li>${escapeHtml(line)}</li>`),
-            '<li class="is-unseen-mask">Separate unseen verification line (revealed only at Step 4)</li>',
+            '<li class="is-unseen-mask">Separate Check Line (revealed only at Step 4)</li>',
           ].join('');
         } else {
           dom.dialogDrillPreview.hidden = true;
@@ -6212,11 +6398,7 @@
     if (!lineText) return;
 
     if (previewMode) {
-      app.localInteractiveSession = true;
-      app.previewElapsedSec = null;
-      app.cameraState = 'off';
-      app.cameraOn = false;
-      startAnimationLoopIfNeeded();
+      exitSamplePreviewMode();
     }
 
     app.weaknessDrillSession = session;
@@ -6242,7 +6424,7 @@
     resetFreshSprint({ keepDrill: true, keepWeaknessDrill: true });
     showToast(
       isUnseen
-        ? `Unseen ${session.label} verification line ready — complete 100% to compare against baseline`
+        ? `Separate Check Line (${session.label}) ready — complete 100% to compare against baseline`
         : `${session.label} targeted drill line ${session.stepIndex + 1}/3 ready`
     );
   }
@@ -6265,18 +6447,11 @@
     if (!pack) return;
     app.patternSeed += 1;
 
-    // Use imported baseline if it contains opportunities for this category, else current pre-drill session baseline
-    const importedCat =
-      app.importedPatternBaseline &&
-      app.importedPatternBaseline.categories &&
-      app.importedPatternBaseline.categories[cat];
-    const useImported = Boolean(importedCat && importedCat.opportunities > 0);
-    const baselineStats = useImported
-      ? { opportunities: importedCat.opportunities, typos: importedCat.typos }
-      : {
-          opportunities: evalRes.recommendedEntry.opportunities,
-          typos: evalRes.recommendedEntry.typos,
-        };
+    // Always use the exact eligible baseline that passed the minimum-sample recommendation gate
+    const baselineStats = {
+      opportunities: evalRes.recommendedEntry.opportunities,
+      typos: evalRes.recommendedEntry.typos,
+    };
 
     app.verificationResult = null;
     const session = {
@@ -6284,7 +6459,7 @@
       label: pack.label,
       symbols: pack.symbols,
       baselineStats,
-      baselineSource: useImported ? 'imported' : 'session',
+      baselineSource: app.importedPatternBaseline ? 'imported_and_session' : 'session',
       pack,
       stepIndex: 0,
     };
@@ -6315,12 +6490,13 @@
       return false;
     }
     app.patternErrorMsg = '';
+    // Replace imported baseline (never accumulate repeated imports on top of each other)
     app.importedPatternBaseline = clonePatternProfile(res.profile);
-    app.weaknessProfile = mergePatternProfiles(app.weaknessProfile, res.profile);
+    recomputeWeaknessProfile();
     app.weaknessDrillSession = null;
     app.verificationResult = null;
     renderWeaknessUI();
-    showToast('Pattern profile imported into RAM — ready for 3 fresh drill lines + unseen check');
+    showToast('Pattern profile imported into RAM (replaced imported baseline) — ready for 3 fresh drill lines + Separate Check Line');
     return true;
   }
 
@@ -7103,6 +7279,7 @@
     if (app.customFormat === 'prose') {
       raw = raw.replace(/\s+/g, ' ');
     }
+    exitSamplePreviewMode();
     app.customText = raw.slice(0, 1200);
     app.passageMode = 'custom';
     app.drillActive = false;
@@ -7211,6 +7388,7 @@
           openCustomPasteModal();
           return;
         }
+        exitSamplePreviewMode();
         app.passageMode = nextMode;
         app.drillActive = false;
         syncModeTabUI();
@@ -7222,6 +7400,7 @@
   if (dom.sprintModeButtons && typeof dom.sprintModeButtons.forEach === 'function') {
     dom.sprintModeButtons.forEach((btn) => {
       btn.addEventListener('click', () => {
+        exitSamplePreviewMode();
         app.sprintMode = btn.dataset.sprintMode || 'passage';
         if (app.mobileControlsOpen) setMobileControlsOpen(false);
         syncModeTabUI();
@@ -7495,15 +7674,12 @@
   });
 
   dom.keyboardExhaleBtn.addEventListener('click', triggerKeyboardExhaleFallback);
-  dom.restartSprintBtn.addEventListener('click', () => resetFreshSprint());
+  dom.restartSprintBtn.addEventListener('click', () => {
+    exitSamplePreviewMode();
+    resetFreshSprint();
+  });
   dom.replayNewSprintBtn.addEventListener('click', () => {
-    if (previewMode === 'replay') {
-      app.localInteractiveSession = true;
-      app.previewElapsedSec = null;
-      app.cameraState = 'off';
-      app.cameraOn = false;
-      startAnimationLoopIfNeeded();
-    }
+    exitSamplePreviewMode();
     const lib = getLibrary();
     if (app.passageMode === 'code') app.codeIndex = (app.codeIndex + 1) % lib.code.length;
     else if (app.passageMode === 'prose') app.proseIndex = (app.proseIndex + 1) % lib.prose.length;
@@ -7571,8 +7747,8 @@
     syncModeTabUI();
 
     if (previewMode) {
-      if (dom.previewBadge) dom.previewBadge.hidden = false;
-      if (dom.consentPreviewBadge) dom.consentPreviewBadge.hidden = false;
+      app.samplePreviewActive = true;
+      syncPreviewBadges();
     }
     syncSessionControlButtons();
 

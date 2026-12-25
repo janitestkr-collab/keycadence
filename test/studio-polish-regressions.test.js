@@ -1253,7 +1253,7 @@ test('Return-tomorrow empty session: import pattern JSON -> 3 fresh drill lines 
     await vmEnv.flushMicrotasks();
 
     assert.equal(vmEnv.getEl('startPatternDrillBtn').disabled, false);
-    assert.ok(vmEnv.getEl('dialogDrillPreview').innerHTML.includes('Separate unseen verification line'));
+    assert.ok(vmEnv.getEl('dialogDrillPreview').innerHTML.includes('Separate Check Line'));
 
     // Start 3 fresh drill lines + 1 separate unseen verification line
     const typedLines = [];
@@ -1339,6 +1339,302 @@ test('Esc stops active camera FIRST when Pattern dialog is open, then closes mod
   assert.equal(patDlg.open, false);
   assert.equal(order[0], 'close(stopsSoFar=1)');
   assert.equal(vmEnv.doc.body.dataset.camera, 'off');
+});
+
+test('Clear Session Data wipes activePassageText, timing/typo arrays, hidden #drillPhraseQuote on both preview & live paths, and clearEpoch discards delayed sprint completion', async () => {
+  // 1. Delayed async sprint/complete after Clear on LIVE path MUST NOT restore history 0->1 or old Custom text
+  let nowMs = 40000;
+  let resolveSlowComplete = null;
+  const customSecret = 'const privateCheck = (x, y) => (x + y) * 2;';
+  const liveVm = createStudioVm({
+    perfNowFn: () => nowMs,
+    fetchImpl: async (url) => {
+      if (url === '/api/session/claim') {
+        return { ok: true, status: 200, async json() { return { ok: true, ownerToken: 'tok_epoch' }; } };
+      }
+      if (url === '/api/session/sprint/complete') {
+        return new Promise((resolve) => {
+          resolveSlowComplete = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              async json() {
+                return {
+                  ok: true,
+                  summary: {
+                    mode: 'code',
+                    cameraUsed: false,
+                    durationSec: 5.0,
+                    finalWpm: 95,
+                    finalAcc: 93.0,
+                    typos: [{ t: 2.0, cursor: 21 }],
+                    wpmSamples: [{ t: 2.0, wpm: 95 }],
+                  },
+                };
+              },
+            });
+        });
+      }
+      if (url === '/api/session/clear') {
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    },
+  });
+  await liveVm.flushMicrotasks();
+
+  // Load Custom code and finish typing it (triggers slow /api/session/sprint/complete in flight)
+  liveVm.getEl('customFmtCode').click();
+  liveVm.getEl('customTextInput').value = customSecret;
+  liveVm.getEl('customTextInput').dispatchEvent('input');
+  liveVm.getEl('applyCustomBtn').click();
+  await liveVm.flushMicrotasks();
+
+  for (let i = 0; i < customSecret.length; i++) {
+    nowMs += 110;
+    const ch = i === 21 ? 'Z' : customSecret[i];
+    liveVm.win.dispatchEvent('keydown', { key: ch, preventDefault() {} });
+  }
+  await liveVm.flushMicrotasks();
+  assert.equal(typeof resolveSlowComplete, 'function', 'Slow sprint/complete request must be in flight');
+
+  // User clicks Clear Session Data BEFORE delayed sprint/complete resolves
+  await liveVm.getEl('footerClearBtn').click();
+  await liveVm.flushMicrotasks();
+  await liveVm.flushMicrotasks();
+
+  // Now the delayed sprint/complete response arrives AFTER Clear succeeded
+  resolveSlowComplete();
+  await liveVm.flushMicrotasks();
+  await liveVm.flushMicrotasks();
+  await liveVm.flushMicrotasks();
+
+  assert.equal(liveVm.getEl('ramHistoryRail').hidden, true, 'Delayed response after Clear must NEVER restore history 0->1');
+  assert.equal(liveVm.getEl('replayStage').hidden, true, 'Delayed response after Clear must NEVER reopen Replay');
+  assert.equal(liveVm.getEl('customTextInput').value, '');
+  assert.equal(
+    liveVm.getEl('drillPhraseQuote').textContent.includes('privateCheck'),
+    false,
+    'Hidden #drillPhraseQuote must NEVER retain old Custom text after Clear'
+  );
+
+  // 2. Live path after normal completion -> Clear MUST wipe hidden #drillPhraseQuote too
+  let now2 = 50000;
+  const liveVm2 = createStudioVm({ perfNowFn: () => now2 });
+  await liveVm2.flushMicrotasks();
+  liveVm2.getEl('customFmtCode').click();
+  liveVm2.getEl('customTextInput').value = customSecret;
+  liveVm2.getEl('customTextInput').dispatchEvent('input');
+  liveVm2.getEl('applyCustomBtn').click();
+  for (let i = 0; i < customSecret.length; i++) {
+    now2 += 100;
+    liveVm2.win.dispatchEvent('keydown', { key: i === 21 ? 'Z' : customSecret[i], preventDefault() {} });
+  }
+  await liveVm2.flushMicrotasks();
+  await liveVm2.flushMicrotasks();
+  assert.ok(liveVm2.getEl('drillPhraseQuote').textContent.includes('privateCheck'));
+
+  await liveVm2.getEl('clearSessionBtn').click();
+  await liveVm2.flushMicrotasks();
+  assert.equal(
+    liveVm2.getEl('drillPhraseQuote').textContent.includes('privateCheck'),
+    false,
+    'Live Clear MUST wipe hidden #drillPhraseQuote DOM text'
+  );
+
+  // 3. ?preview=replay path: Custom code -> complete -> Clear wipes activePassageText, timing/typo arrays, and Custom text
+  let now3 = 60000;
+  const prevVm = createStudioVm({ search: '?preview=replay', perfNowFn: () => now3 });
+  prevVm.getEl('customFmtCode').click();
+  prevVm.getEl('customTextInput').value = customSecret;
+  prevVm.getEl('customTextInput').dispatchEvent('input');
+  prevVm.getEl('applyCustomBtn').click();
+  for (let i = 0; i < customSecret.length; i++) {
+    now3 += 110;
+    prevVm.win.dispatchEvent('keydown', { key: i === 21 || i === 24 || i === 31 ? 'Z' : customSecret[i], preventDefault() {} });
+  }
+  await prevVm.flushMicrotasks();
+  await prevVm.flushMicrotasks();
+  assert.ok(prevVm.getEl('drillPhraseQuote').textContent.includes('privateCheck'));
+
+  await prevVm.getEl('clearSessionBtn').click();
+  await prevVm.flushMicrotasks();
+  assert.equal(prevVm.getEl('ramHistoryRail').hidden, true);
+  assert.equal(prevVm.getEl('customTextInput').value, '');
+  assert.equal(prevVm.getEl('drillPhraseQuote').textContent.includes('privateCheck'), false);
+  // Clicking Start Next Sprint after Clear must load curated passage, NEVER old Custom text
+  prevVm.getEl('replayNewSprintBtn').click();
+  assert.equal(prevVm.getEl('sprintClockMeta').textContent.includes(`/ ${customSecret.length} chars`), false);
+  assert.equal(prevVm.fetchCalls.length, 0);
+});
+
+test('Applying Custom code directly from ?preview=replay exits Sample Preview cleanly and shows real user replay stats + Unmeasured breath', async () => {
+  let nowMs = 70000;
+  const vmEnv = createStudioVm({ search: '?preview=replay', perfNowFn: () => nowMs });
+  assert.equal(vmEnv.getEl('previewBadge').hidden, false, 'Initial ?preview=replay shows Sample Preview badge');
+
+  // Skip Try button entirely — apply Custom code directly from ?preview=replay
+  const customLine = 'const directRun = (a, b) => (a * b) + (a - b);';
+  vmEnv.getEl('customFmtCode').click();
+  vmEnv.getEl('customTextInput').value = customLine;
+  vmEnv.getEl('customTextInput').dispatchEvent('input');
+  vmEnv.getEl('applyCustomBtn').click();
+
+  assert.equal(vmEnv.getEl('previewBadge').hidden, true, 'Applying Custom from ?preview=replay MUST hide Sample Preview badge');
+
+  // Type full line with 3 intentional typos
+  for (let i = 0; i < customLine.length; i++) {
+    nowMs += 115;
+    const ch = i === 18 || i === 28 || i === 38 ? 'Z' : customLine[i];
+    vmEnv.win.dispatchEvent('keydown', { key: ch, preventDefault() {} });
+  }
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+
+  assert.equal(vmEnv.getEl('previewBadge').hidden, true);
+  assert.equal(vmEnv.getEl('replayStage').hidden, false);
+  const eyebrow = vmEnv.getEl('replayEyebrow').textContent;
+  const statsHtml = vmEnv.getEl('replayHeroStats').innerHTML;
+  assert.equal(eyebrow.includes('SAMPLE PREVIEW'), false, `Replay eyebrow must not stay Sample Preview, got: ${eyebrow}`);
+  assert.equal(eyebrow.includes('45.0S'), false, `Replay eyebrow must not show sample 45.0S, got: ${eyebrow}`);
+  assert.ok(eyebrow.includes('KEYBOARD-ONLY'), `Replay eyebrow must reflect real keyboard-only run, got: ${eyebrow}`);
+  assert.ok(statsHtml.includes('3 typos'), `Replay stats must show user's 3 typos (not sample 1 typo), got: ${statsHtml}`);
+  assert.ok(statsHtml.includes('Breath: Unmeasured'), `Replay stats must show Unmeasured breath (not sample 6.2s hold), got: ${statsHtml}`);
+  assert.equal(statsHtml.includes('6.2s'), false, 'User replay must never show sample 6.2s breath hold');
+  assert.equal(vmEnv.fetchCalls.length, 0);
+});
+
+test('Pattern JSON import replaces imported baseline (no 1/2+1/2=2/4 doubling), enforces same minimum-sample gate on comparison, and excludes drill practice from baseline export', async () => {
+  // 1. compareVerificationAgainstBaseline enforces the EXACT same minimum-sample gate as recommendation
+  const lowBaseOpp = compareVerificationAgainstBaseline('parentheses', { opportunities: 2, typos: 2 }, { opportunities: 8, typos: 0 });
+  assert.equal(lowBaseOpp.comparable, false);
+  assert.equal(lowBaseOpp.status, 'insufficient_sample');
+
+  const lowBaseTyp = compareVerificationAgainstBaseline('parentheses', { opportunities: 8, typos: 1 }, { opportunities: 8, typos: 0 });
+  assert.equal(lowBaseTyp.comparable, false);
+  assert.equal(lowBaseTyp.status, 'insufficient_sample');
+
+  const lowVerOpp = compareVerificationAgainstBaseline('parentheses', { opportunities: 8, typos: 4 }, { opportunities: 2, typos: 0 });
+  assert.equal(lowVerOpp.comparable, false);
+  assert.equal(lowVerOpp.status, 'insufficient_sample');
+
+  // 2. Repeated import of 1/2 MUST replace (stay 1/2, withheld — NEVER double to 2/4)
+  let nowMs = 80000;
+  const vmEnv = createStudioVm({ perfNowFn: () => nowMs });
+  await vmEnv.flushMicrotasks();
+
+  const smallPatternJson = JSON.stringify({
+    schemaVersion: 1,
+    categories: {
+      parentheses: { opportunities: 2, typos: 1 },
+      braces: { opportunities: 0, typos: 0 },
+      brackets: { opportunities: 0, typos: 0 },
+      arrows_ops: { opportunities: 0, typos: 0 },
+      colons_semicolons: { opportunities: 0, typos: 0 },
+      quotes: { opportunities: 0, typos: 0 },
+    },
+  });
+
+  const fileInput = vmEnv.getEl('patternFileInput');
+  fileInput.files = [{ text: async () => smallPatternJson }];
+  fileInput.dispatchEvent('change');
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+  assert.equal(vmEnv.getEl('startPatternDrillBtn').disabled, true, '1/2 sample must stay withheld');
+  assert.ok(vmEnv.getEl('dialogCategoryGrid').innerHTML.includes('<strong>1</strong> / 2 typos'));
+
+  // Import the exact same 1/2 file a SECOND time
+  fileInput.files = [{ text: async () => smallPatternJson }];
+  fileInput.dispatchEvent('change');
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+  assert.equal(vmEnv.getEl('startPatternDrillBtn').disabled, true, 'Double import of 1/2 MUST NOT unlock at 2/4');
+  assert.ok(vmEnv.getEl('dialogCategoryGrid').innerHTML.includes('<strong>1</strong> / 2 typos'));
+  assert.equal(vmEnv.getEl('dialogCategoryGrid').innerHTML.includes('<strong>2</strong> / 4 typos'), false);
+
+  // 3. Import 4/8 -> run 3 drill lines + Separate Check Line -> Export Pattern JSON MUST still export 4/8 (drill excluded!)
+  const validPatternJson = JSON.stringify({
+    schemaVersion: 1,
+    categories: {
+      parentheses: { opportunities: 8, typos: 4 },
+      braces: { opportunities: 0, typos: 0 },
+      brackets: { opportunities: 0, typos: 0 },
+      arrows_ops: { opportunities: 0, typos: 0 },
+      colons_semicolons: { opportunities: 0, typos: 0 },
+      quotes: { opportunities: 0, typos: 0 },
+    },
+  });
+  fileInput.files = [{ text: async () => validPatternJson }];
+  fileInput.dispatchEvent('change');
+  await vmEnv.flushMicrotasks();
+  await vmEnv.flushMicrotasks();
+  assert.equal(vmEnv.getEl('startPatternDrillBtn').disabled, false);
+
+  vmEnv.getEl('startPatternDrillBtn').click();
+  const pack = generateSyntaxDrillPack('parentheses', { seed: 0 });
+  const allSteps = [...pack.drillLines, pack.verificationLine];
+  for (let step = 0; step < 4; step++) {
+    const line = allSteps[step];
+    for (let i = 0; i < line.length; i++) {
+      nowMs += 100;
+      vmEnv.win.dispatchEvent('keydown', { key: line[i], preventDefault() {} });
+    }
+    await vmEnv.flushMicrotasks();
+    await vmEnv.flushMicrotasks();
+    if (step < 3) vmEnv.getEl('replayStartPatternDrillBtn').click();
+  }
+
+  // Verify verdict uses honest "Separate Check Line" label (never over-claiming cross-session unseen guarantee)
+  const verdictHtml = vmEnv.getEl('weaknessVerdictBox').innerHTML;
+  assert.ok(verdictHtml.includes('Separate Check Line'), `Expected Separate Check Line label, got: ${verdictHtml}`);
+  assert.equal(verdictHtml.toLowerCase().includes('unseen'), false);
+
+  // Export Pattern JSON after completing 3 drill lines + Separate Check Line -> MUST remain 4/8 (drill excluded!)
+  vmEnv.getEl('replayExportPatternBtn').click();
+  assert.ok(vmEnv.createdDownloads.length >= 1);
+  const lastDownload = vmEnv.createdDownloads[vmEnv.createdDownloads.length - 1];
+  const exportedObj = JSON.parse(vmEnv.blobStore.get(lastDownload.href));
+  assert.deepEqual(exportedObj.categories.parentheses, { opportunities: 8, typos: 4 });
+});
+
+test('Synthetic multi-char insertText and insertReplacementText bursts withhold speed/WPM delta comparison instead of reporting 1,200 WPM', async () => {
+  for (const syntheticType of ['insertText', 'insertReplacementText']) {
+    let nowMs = 90000;
+    const vmEnv = createStudioVm({ search: '?preview=replay', perfNowFn: () => nowMs });
+    const targetLine = 'const stable = batch.filter((f) => f.ok && f.deltaMs <= 42);';
+    assert.equal(targetLine.length, 60);
+
+    // Attempt 1: normal single-key typing with 1 typo at index 27
+    vmEnv.getEl('drillPhraseBtn').click();
+    for (let i = 0; i < targetLine.length; i++) {
+      nowMs += 130;
+      vmEnv.win.dispatchEvent('keydown', { key: i === 27 ? 'Z' : targetLine[i], preventDefault() {} });
+    }
+    await vmEnv.flushMicrotasks();
+    await vmEnv.flushMicrotasks();
+
+    // Attempt 2: 4 synthetic 15-char bursts at the SAME timestamp via beforeinput
+    vmEnv.getEl('drillPhraseBtn').click();
+    const bridge = vmEnv.getEl('mobileInputBridge');
+    for (let offset = 0; offset < 60; offset += 15) {
+      bridge.dispatchEvent('beforeinput', {
+        inputType: syntheticType,
+        data: targetLine.slice(offset, offset + 15),
+        preventDefault() {},
+      });
+    }
+    await vmEnv.flushMicrotasks();
+    await vmEnv.flushMicrotasks();
+
+    assert.equal(vmEnv.getEl('attemptDeltaPanel').hidden, false);
+    const deltaHtml = vmEnv.getEl('attemptDeltaGrid').innerHTML;
+    assert.ok(deltaHtml.includes('Withheld'), `${syntheticType}: speed delta must be Withheld, got: ${deltaHtml}`);
+    assert.equal(deltaHtml.includes('1200'), false, `${syntheticType}: must NEVER emit 1200 WPM`);
+    assert.equal(deltaHtml.includes('1,200'), false, `${syntheticType}: must NEVER emit 1,200 WPM`);
+    assert.equal(deltaHtml.includes('7200'), false, `${syntheticType}: must NEVER emit 7200 WPM`);
+    assert.equal(deltaHtml.includes('Line Time'), false, `${syntheticType}: must withhold Line Time on multi-char burst`);
+    assert.ok(deltaHtml.includes('1 → <strong>0</strong>'), `${syntheticType}: typo comparison still shown cleanly`);
+  }
 });
 
 test('Public assets and source files contain zero forbidden internal strings, local paths, or external font CDNs', () => {
