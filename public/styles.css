@@ -2483,6 +2483,19 @@ body[data-camera="error"] .subcue-message {
   line-height: 1.4;
 }
 
+.proof-col-sub {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+}
+
+.proof-col-sub[hidden] {
+  display: none;
+}
+
 .proof-col-meta {
   margin: 0;
   font-size: 12px;
@@ -2892,6 +2905,33 @@ body[data-camera="error"] .subcue-message {
   font-size: 11px;
   color: var(--ash);
   margin-left: auto;
+}
+
+.compat-link-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  margin-left: 4px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  transition: color 140ms var(--ease-out), background-color 140ms var(--ease-out);
+}
+
+.compat-link-btn:hover {
+  color: var(--ink);
+  background: var(--tonal-bg);
+}
+
+.compat-link-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 dialog.studio-dialog.pattern-dialog {

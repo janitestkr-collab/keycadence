@@ -575,6 +575,27 @@
       }
     }
 
+    const spanWrongSet = new Set();
+    for (const tp of spanTypos) {
+      if (tp && typeof tp.cursor === 'number' && Number.isInteger(tp.cursor)) {
+        spanWrongSet.add(tp.cursor);
+      }
+    }
+    const syntaxCategories = {};
+    for (const key of SYNTAX_CATEGORY_KEYS) {
+      syntaxCategories[key] = { opportunities: 0, typos: 0 };
+    }
+    if (typeof attemptModel.passageText === 'string' && attemptModel.passageText.length > 0) {
+      for (const reqIdx of requiredIndices) {
+        const cat = classifySyntaxChar(attemptModel.passageText, reqIdx);
+        if (!cat) continue;
+        syntaxCategories[cat].opportunities += 1;
+        if (spanWrongSet.has(reqIdx)) {
+          syntaxCategories[cat].typos += 1;
+        }
+      }
+    }
+
     return {
       valid: true,
       startChar,
@@ -591,6 +612,7 @@
       charLength: expectedChars,
       typoCount,
       typos: spanTypos,
+      syntaxCategories,
       finalWpm,
       finalAcc,
       speedWithheld,
@@ -735,6 +757,22 @@
         'Multi-char input detected — speed/time comparison withheld'
       : null;
 
+    let syntaxCategories = null;
+    if (base1.syntaxCategories && base2.syntaxCategories) {
+      syntaxCategories = {};
+      for (const key of SYNTAX_CATEGORY_KEYS) {
+        const c1 = base1.syntaxCategories[key] || { opportunities: 0, typos: 0 };
+        const c2 = base2.syntaxCategories[key] || { opportunities: 0, typos: 0 };
+        const opps = Math.max(c1.opportunities, c2.opportunities);
+        syntaxCategories[key] = {
+          opportunities: opps,
+          from: c1.typos,
+          to: c2.typos,
+          delta: c2.typos - c1.typos,
+        };
+      }
+    }
+
     return {
       comparable: true,
       status: 'complete',
@@ -747,6 +785,7 @@
           ? { from: dur1, to: dur2, delta: +(dur2 - dur1).toFixed(2) }
           : null,
       typos: { from: typos1, to: typos2, delta: typos2 - typos1 },
+      syntaxCategories,
       speed: !speedWithheld ? { from: wpm1, to: wpm2, delta: wpm2 - wpm1 } : null,
       accuracy: { from: acc1, to: acc2, delta: +(acc2 - acc1).toFixed(1) },
       peakPulseDelta: hasPulse
@@ -1727,24 +1766,82 @@
 
     if (isGitDiff) {
       let inHunk = false;
+      let oldRemaining = 0;
+      let newRemaining = 0;
       let newLineNo = 1;
       for (const line of rawLines) {
-        if (isGitDiffHeaderLine(line)) {
+        if (/^diff --git\s/.test(line)) {
+          inHunk = false;
+          oldRemaining = 0;
+          newRemaining = 0;
           strippedHeaderCount += 1;
           continue;
         }
-        const hunkMatch = line.match(/^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
+        if (/^\\\s+No newline at end of file/.test(line)) {
+          strippedHeaderCount += 1;
+          continue;
+        }
+        const hunkMatch = line.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/);
         if (hunkMatch) {
           inHunk = true;
-          newLineNo = Math.max(1, parseInt(hunkMatch[1], 10) || 1);
+          oldRemaining = hunkMatch[2] !== undefined ? parseInt(hunkMatch[2], 10) : 1;
+          newRemaining = hunkMatch[4] !== undefined ? parseInt(hunkMatch[4], 10) : 1;
+          newLineNo = Math.max(1, parseInt(hunkMatch[3], 10) || 1);
           strippedHeaderCount += 1;
           continue;
         }
-        if (line.startsWith('-') && !line.startsWith('---')) {
+        const hunkDone = inHunk && oldRemaining <= 0 && newRemaining <= 0;
+        if ((!inHunk || hunkDone) && isGitDiffHeaderLine(line)) {
+          inHunk = false;
+          oldRemaining = 0;
+          newRemaining = 0;
+          strippedHeaderCount += 1;
+          continue;
+        }
+        if (inHunk) {
+          if (line.startsWith('-')) {
+            strippedDeletedCount += 1;
+            if (oldRemaining > 0) oldRemaining -= 1;
+            continue;
+          }
+          if (line.startsWith('+')) {
+            const contentRaw = line.slice(1);
+            const norm = normalizeCodeLine(contentRaw, tabWidth);
+            if (norm.text.trim().length > 0) {
+              parsedLines.push({
+                index: parsedLines.length,
+                lineNumber: newLineNo,
+                sourceType: 'added',
+                ...norm,
+              });
+            }
+            newLineNo += 1;
+            if (newRemaining > 0) newRemaining -= 1;
+            continue;
+          }
+          if (line.startsWith(' ')) {
+            const contentRaw = line.slice(1);
+            const norm = normalizeCodeLine(contentRaw, tabWidth);
+            if (norm.text.trim().length > 0) {
+              parsedLines.push({
+                index: parsedLines.length,
+                lineNumber: newLineNo,
+                sourceType: 'context',
+                ...norm,
+              });
+            }
+            newLineNo += 1;
+            if (oldRemaining > 0) oldRemaining -= 1;
+            if (newRemaining > 0) newRemaining -= 1;
+            continue;
+          }
+          continue;
+        }
+        if (line.startsWith('-') && !/^---\s/.test(line)) {
           strippedDeletedCount += 1;
           continue;
         }
-        if (line.startsWith('+') && !line.startsWith('+++')) {
+        if (line.startsWith('+') && !/^\+\+\+\s/.test(line)) {
           const contentRaw = line.slice(1);
           const norm = normalizeCodeLine(contentRaw, tabWidth);
           if (norm.text.trim().length > 0) {
@@ -1752,20 +1849,6 @@
               index: parsedLines.length,
               lineNumber: newLineNo,
               sourceType: 'added',
-              ...norm,
-            });
-          }
-          newLineNo += 1;
-          continue;
-        }
-        if (inHunk && line.startsWith(' ')) {
-          const contentRaw = line.slice(1);
-          const norm = normalizeCodeLine(contentRaw, tabWidth);
-          if (norm.text.trim().length > 0) {
-            parsedLines.push({
-              index: parsedLines.length,
-              lineNumber: newLineNo,
-              sourceType: 'context',
               ...norm,
             });
           }
@@ -1847,17 +1930,17 @@
   const PATTERN_DEPTHS = Object.freeze(['standard', 'deep']);
   const PATTERN_DEPTH_SET = new Set(PATTERN_DEPTHS);
   const PATTERN_SCHEMA_VERSION = 1;
-  const MAX_PROGRESSION_RUNS = 5;
+  const MAX_PROGRESSION_RUNS = 8;
   const MIN_RECOMMEND_OPPORTUNITIES = 3;
   const MIN_RECOMMEND_TYPOS = 2;
 
   const SYNTAX_CATEGORY_META = Object.freeze({
-    parentheses: Object.freeze({ label: 'Parentheses', symbols: '()' }),
-    braces: Object.freeze({ label: 'Braces', symbols: '{}' }),
-    brackets: Object.freeze({ label: 'Brackets', symbols: '[]' }),
-    arrows_ops: Object.freeze({ label: 'Arrows & Ops', symbols: '=> -> <= >=' }),
-    colons_semicolons: Object.freeze({ label: 'Colons & Semicolons', symbols: ': ;' }),
-    quotes: Object.freeze({ label: 'Quotes', symbols: '"" \'\' ``' }),
+    parentheses: Object.freeze({ label: 'Parentheses', shortLabel: 'Parens', symbols: '()' }),
+    braces: Object.freeze({ label: 'Braces', shortLabel: 'Braces', symbols: '{}' }),
+    brackets: Object.freeze({ label: 'Brackets', shortLabel: 'Brackets', symbols: '[]' }),
+    arrows_ops: Object.freeze({ label: 'Arrows & Ops', shortLabel: 'Arrows & Ops', symbols: '=> -> <= >=' }),
+    colons_semicolons: Object.freeze({ label: 'Colons & Semicolons', shortLabel: 'Colons & Semis', symbols: ': ;' }),
+    quotes: Object.freeze({ label: 'Quotes', shortLabel: 'Quotes', symbols: '"" \'\' ``' }),
   });
 
   const MULTI_LANG_DRILL_BANK = Object.freeze({
@@ -2719,6 +2802,131 @@
     return false;
   }
 
+  function computeRunErrorRatePct(missed, opportunities) {
+    if (!Number.isFinite(opportunities) || opportunities <= 0) return 0;
+    const clamped = Math.max(0, Math.min(opportunities, Number(missed) || 0));
+    return +((clamped / opportunities) * 100).toFixed(1);
+  }
+
+  function getRunMissedCount(run) {
+    if (!run || typeof run !== 'object') return 0;
+    if (Number.isSafeInteger(run.missed) && run.missed >= 0) return run.missed;
+    if (Number.isSafeInteger(run.typos) && run.typos >= 0) return run.typos;
+    return 0;
+  }
+
+  function isFullPromptMetaRun(run) {
+    if (!run || typeof run !== 'object') return false;
+    const catOk =
+      Number.isSafeInteger(run.catIdx) &&
+      run.catIdx >= 0 &&
+      run.catIdx < SYNTAX_CATEGORY_KEYS.length;
+    const langOk =
+      Number.isSafeInteger(run.langIdx) &&
+      run.langIdx >= 0 &&
+      run.langIdx < PATTERN_LANGUAGES.length;
+    const depthOk =
+      Number.isSafeInteger(run.depthIdx) &&
+      run.depthIdx >= 0 &&
+      run.depthIdx < PATTERN_DEPTHS.length;
+    if (!catOk || !langOk || !depthOk) return false;
+    const bank =
+      MULTI_LANG_DRILL_BANK[SYNTAX_CATEGORY_KEYS[run.catIdx]][PATTERN_LANGUAGES[run.langIdx]][
+        PATTERN_DEPTHS[run.depthIdx]
+      ];
+    const maxPrompts = bank && Array.isArray(bank.unseen) ? bank.unseen.length : 0;
+    return Boolean(
+      Number.isSafeInteger(run.promptIdx) &&
+        run.promptIdx >= 0 &&
+        run.promptIdx < maxPrompts &&
+        Number.isSafeInteger(run.missed) &&
+        run.missed >= 0 &&
+        Number.isSafeInteger(run.opportunities) &&
+        run.opportunities >= 1 &&
+        run.missed <= run.opportunities &&
+        Number.isSafeInteger(run.baselineMissed) &&
+        run.baselineMissed >= 0 &&
+        Number.isSafeInteger(run.baselineOpportunities) &&
+        run.baselineOpportunities >= 1 &&
+        run.baselineMissed <= run.baselineOpportunities &&
+        (run.isReview === 0 || run.isReview === 1) &&
+        (run.postWithheldRetry === 0 || run.postWithheldRetry === 1)
+    );
+  }
+
+  function summarizeCheckProgression(runs) {
+    const list = Array.isArray(runs) ? runs : [];
+    const totalRuns = list.length;
+    const uniqueImprovedKeys = new Set();
+    const uniquePromptKeys = new Set();
+    let reviewRuns = 0;
+    let postWithheldRuns = 0;
+    let hasLegacyRunsWithoutPromptMeta = false;
+
+    for (const run of list) {
+      if (!run || typeof run !== 'object') continue;
+      if (!isFullPromptMetaRun(run)) {
+        hasLegacyRunsWithoutPromptMeta = true;
+        continue;
+      }
+      const key = `${run.langIdx}:${run.depthIdx}:${run.catIdx}:${run.promptIdx}`;
+      uniquePromptKeys.add(key);
+      if (run.isReview === 1) reviewRuns += 1;
+      if (run.postWithheldRetry === 1) postWithheldRuns += 1;
+      const improved =
+        run.missed * run.baselineOpportunities < run.baselineMissed * run.opportunities;
+      if (run.isReview === 0 && run.postWithheldRetry === 0 && improved) {
+        uniqueImprovedKeys.add(key);
+      }
+    }
+
+    return {
+      totalRuns,
+      independentImprovedCount: uniqueImprovedKeys.size,
+      uniquePromptCount: uniquePromptKeys.size,
+      reviewRuns,
+      postWithheldRuns,
+      hasLegacyRunsWithoutPromptMeta,
+      canClaimIndependentChecks: totalRuns > 0 && !hasLegacyRunsWithoutPromptMeta,
+    };
+  }
+
+  function pickPrimarySameLineCategory(syntaxCategories) {
+    if (!syntaxCategories || typeof syntaxCategories !== 'object') return null;
+    const candidates = [];
+    for (const key of SYNTAX_CATEGORY_KEYS) {
+      const entry = syntaxCategories[key];
+      if (!entry || typeof entry.opportunities !== 'number' || entry.opportunities <= 0) continue;
+      const from = Number(entry.from) || 0;
+      const to = Number(entry.to) || 0;
+      candidates.push({
+        key,
+        shortLabel: (SYNTAX_CATEGORY_META[key] && SYNTAX_CATEGORY_META[key].shortLabel) || key,
+        opportunities: entry.opportunities,
+        from,
+        to,
+        activity: from + to,
+      });
+    }
+    if (candidates.length === 0) return null;
+    const withMisses = candidates.filter((c) => c.activity > 0);
+    if (withMisses.length > 0) {
+      withMisses.sort((a, b) => {
+        if (b.from !== a.from) return b.from - a.from;
+        if (b.activity !== a.activity) return b.activity - a.activity;
+        return SYNTAX_CATEGORY_KEYS.indexOf(a.key) - SYNTAX_CATEGORY_KEYS.indexOf(b.key);
+      });
+      return withMisses[0];
+    }
+    const parens = candidates.find((c) => c.key === 'parentheses');
+    if (parens) return parens;
+    candidates.sort((a, b) => {
+      if (b.opportunities !== a.opportunities) return b.opportunities - a.opportunities;
+      return SYNTAX_CATEGORY_KEYS.indexOf(a.key) - SYNTAX_CATEGORY_KEYS.indexOf(b.key);
+    });
+    return candidates[0];
+  }
+
   function cloneProgression(progression) {
     const out = createEmptyProgression();
     if (!progression || typeof progression !== 'object') return out;
@@ -2729,13 +2937,32 @@
         const cleanList = [];
         for (const item of list.slice(-MAX_PROGRESSION_RUNS)) {
           if (!item || typeof item !== 'object') continue;
+          if (isFullPromptMetaRun(item) && SYNTAX_CATEGORY_KEYS[item.catIdx] === key) {
+            cleanList.push({
+              langIdx: item.langIdx,
+              depthIdx: item.depthIdx,
+              catIdx: item.catIdx,
+              promptIdx: item.promptIdx,
+              missed: item.missed,
+              opportunities: item.opportunities,
+              baselineMissed: item.baselineMissed,
+              baselineOpportunities: item.baselineOpportunities,
+              isReview: item.isReview,
+              postWithheldRetry: item.postWithheldRetry,
+            });
+            continue;
+          }
           const opp = Number.isSafeInteger(item.opportunities) && item.opportunities >= 1 ? item.opportunities : 0;
           if (opp < 1) continue;
-          const typ = Number.isSafeInteger(item.typos) && item.typos >= 0 ? Math.min(opp, item.typos) : 0;
+          const rawMissed = Number.isSafeInteger(item.missed)
+            ? item.missed
+            : Number.isSafeInteger(item.typos)
+              ? item.typos
+              : 0;
+          const missed = rawMissed >= 0 ? Math.min(opp, rawMissed) : 0;
           cleanList.push({
-            typos: typ,
+            missed,
             opportunities: opp,
-            errorRatePct: +((typ / opp) * 100).toFixed(1),
           });
         }
         if (cleanList.length > 0) out.checkRuns[key] = cleanList;
@@ -3012,17 +3239,23 @@
       rotatedUnseen.find((l) => !drillSet.has(l.trim())) ||
       unseenList[checkOffset % unseenList.length];
     const verificationOpportunities = analyzeRunSyntaxStats(verificationLine).categories[category].opportunities;
+    const promptIdx = Math.max(0, unseenList.indexOf(verificationLine));
 
     return {
       category,
+      catIdx: SYNTAX_CATEGORY_KEYS.indexOf(category),
       language,
+      langIdx: PATTERN_LANGUAGES.indexOf(language),
       languageLabel: PATTERN_LANGUAGE_LABELS[language],
       depth,
+      depthIdx: PATTERN_DEPTHS.indexOf(depth),
       label: meta.label,
       symbols: meta.symbols,
       drillLines,
       verificationLine,
       verificationOpportunities,
+      promptIdx,
+      unseenBankSize: unseenList.length,
       checkIndexUsed: checkOffset,
     };
   }
@@ -3159,7 +3392,7 @@
     };
   }
 
-  function buildPatternExportPayload(profile, progression = null) {
+  function buildPatternExportPayload(profile, progression = null, options = {}) {
     const clean = clonePatternProfile(profile);
     const categories = {};
     for (const key of SYNTAX_CATEGORY_KEYS) {
@@ -3171,6 +3404,9 @@
       schemaVersion: PATTERN_SCHEMA_VERSION,
       categories,
     };
+    if (options && options.countsOnly === true) {
+      return payload;
+    }
     const cleanProg = progression ? cloneProgression(progression) : null;
     if (cleanProg && hasAnyProgression(cleanProg)) {
       payload.progression = cleanProg;
@@ -3259,7 +3495,7 @@
       normalized.categories[catKey] = { opportunities: opp, typos: typ };
     }
 
-    // Optional additive Schema v1.1-compatible progression (strictly counts & cursors only)
+    // Optional additive integer-only progression (reads v1.0-v1.5; exports strict integers only)
     const normalizedProgression = createEmptyProgression();
     if (Object.prototype.hasOwnProperty.call(parsed, 'progression')) {
       const prog = parsed.progression;
@@ -3276,7 +3512,20 @@
         if (!isPlainObject(prog.checkRuns)) {
           return { ok: false, error: '"progression.checkRuns" must be a plain object.' };
         }
-        const allowedRunKeys = new Set(['typos', 'opportunities', 'errorRatePct']);
+        const v15MetaKeys = [
+          'langIdx',
+          'depthIdx',
+          'catIdx',
+          'promptIdx',
+          'missed',
+          'opportunities',
+          'baselineMissed',
+          'baselineOpportunities',
+          'isReview',
+          'postWithheldRetry',
+        ];
+        const v15MetaKeySet = new Set(v15MetaKeys);
+        const legacyKeySet = new Set(['typos', 'missed', 'opportunities', 'errorRatePct']);
         for (const [ck, list] of Object.entries(prog.checkRuns)) {
           if (!SYNTAX_CATEGORY_SET.has(ck)) {
             return { ok: false, error: `Rejected unknown category "${ck}" inside progression.checkRuns.` };
@@ -3289,8 +3538,71 @@
             if (!isPlainObject(run)) {
               return { ok: false, error: `Each entry in progression.checkRuns.${ck} must be a plain object.` };
             }
-            for (const rk of Object.keys(run)) {
-              if (!allowedRunKeys.has(rk)) {
+            const runKeys = Object.keys(run);
+            const hasAnyV15Meta = runKeys.some((rk) =>
+              rk === 'langIdx' ||
+              rk === 'depthIdx' ||
+              rk === 'catIdx' ||
+              rk === 'promptIdx' ||
+              rk === 'baselineMissed' ||
+              rk === 'baselineOpportunities' ||
+              rk === 'isReview' ||
+              rk === 'postWithheldRetry'
+            );
+            if (hasAnyV15Meta) {
+              for (const rk of runKeys) {
+                if (!v15MetaKeySet.has(rk)) {
+                  return { ok: false, error: `Rejected unknown field "${rk}" inside progression.checkRuns.${ck}.` };
+                }
+              }
+              for (const reqKey of v15MetaKeys) {
+                if (!Object.prototype.hasOwnProperty.call(run, reqKey)) {
+                  return { ok: false, error: `progression.checkRuns.${ck} is missing required integer field "${reqKey}".` };
+                }
+                if (typeof run[reqKey] !== 'number' || !Number.isSafeInteger(run[reqKey])) {
+                  return { ok: false, error: `progression.checkRuns.${ck}.${reqKey} must be a strict integer.` };
+                }
+              }
+              if (run.catIdx < 0 || run.catIdx >= SYNTAX_CATEGORY_KEYS.length || SYNTAX_CATEGORY_KEYS[run.catIdx] !== ck) {
+                return { ok: false, error: `progression.checkRuns.${ck}.catIdx does not match category "${ck}".` };
+              }
+              if (run.langIdx < 0 || run.langIdx >= PATTERN_LANGUAGES.length) {
+                return { ok: false, error: `progression.checkRuns.${ck}.langIdx out of bounds.` };
+              }
+              if (run.depthIdx < 0 || run.depthIdx >= PATTERN_DEPTHS.length) {
+                return { ok: false, error: `progression.checkRuns.${ck}.depthIdx out of bounds.` };
+              }
+              const bank = MULTI_LANG_DRILL_BANK[ck][PATTERN_LANGUAGES[run.langIdx]][PATTERN_DEPTHS[run.depthIdx]];
+              if (run.promptIdx < 0 || run.promptIdx >= bank.unseen.length) {
+                return { ok: false, error: `progression.checkRuns.${ck}.promptIdx out of bounds.` };
+              }
+              if (run.opportunities < 1 || run.missed < 0 || run.missed > run.opportunities) {
+                return { ok: false, error: `progression.checkRuns.${ck} missed/opportunities out of bounds.` };
+              }
+              if (run.baselineOpportunities < 1 || run.baselineMissed < 0 || run.baselineMissed > run.baselineOpportunities) {
+                return { ok: false, error: `progression.checkRuns.${ck} baselineMissed/baselineOpportunities out of bounds.` };
+              }
+              if ((run.isReview !== 0 && run.isReview !== 1) || (run.postWithheldRetry !== 0 && run.postWithheldRetry !== 1)) {
+                return { ok: false, error: `progression.checkRuns.${ck} flags must be integer 0 or 1.` };
+              }
+              cleanRuns.push({
+                langIdx: run.langIdx,
+                depthIdx: run.depthIdx,
+                catIdx: run.catIdx,
+                promptIdx: run.promptIdx,
+                missed: run.missed,
+                opportunities: run.opportunities,
+                baselineMissed: run.baselineMissed,
+                baselineOpportunities: run.baselineOpportunities,
+                isReview: run.isReview,
+                postWithheldRetry: run.postWithheldRetry,
+              });
+              continue;
+            }
+
+            // Legacy v1.4 or minimal count-only progression entry (normalized to strict integer-only on load)
+            for (const rk of runKeys) {
+              if (!legacyKeySet.has(rk)) {
                 return { ok: false, error: `Rejected unknown field "${rk}" inside progression.checkRuns.${ck}.` };
               }
             }
@@ -3301,13 +3613,19 @@
             ) {
               return { ok: false, error: `progression.checkRuns.${ck} opportunities must be a positive integer.` };
             }
+            const hasMissed = Object.prototype.hasOwnProperty.call(run, 'missed');
+            const hasTypos = Object.prototype.hasOwnProperty.call(run, 'typos');
+            if (!hasMissed && !hasTypos) {
+              return { ok: false, error: `progression.checkRuns.${ck} must specify integer missed or typos.` };
+            }
+            const rawMissed = hasMissed ? run.missed : run.typos;
             if (
-              typeof run.typos !== 'number' ||
-              !Number.isSafeInteger(run.typos) ||
-              run.typos < 0 ||
-              run.typos > run.opportunities
+              typeof rawMissed !== 'number' ||
+              !Number.isSafeInteger(rawMissed) ||
+              rawMissed < 0 ||
+              rawMissed > run.opportunities
             ) {
-              return { ok: false, error: `progression.checkRuns.${ck} typos must be an integer between 0 and opportunities.` };
+              return { ok: false, error: `progression.checkRuns.${ck} missed/typos must be an integer between 0 and opportunities.` };
             }
             if (
               Object.prototype.hasOwnProperty.call(run, 'errorRatePct') &&
@@ -3319,9 +3637,8 @@
               return { ok: false, error: `progression.checkRuns.${ck} errorRatePct must be a number between 0 and 100.` };
             }
             cleanRuns.push({
-              typos: run.typos,
+              missed: rawMissed,
               opportunities: run.opportunities,
-              errorRatePct: +((run.typos / run.opportunities) * 100).toFixed(1),
             });
           }
           if (cleanRuns.length > 0) normalizedProgression.checkRuns[ck] = cleanRuns;
@@ -3553,6 +3870,10 @@
       createEmptyProgression,
       cloneProgression,
       hasAnyProgression,
+      computeRunErrorRatePct,
+      isFullPromptMetaRun,
+      summarizeCheckProgression,
+      pickPrimarySameLineCategory,
       getDrillSlotKey,
       formatPatternShortfall,
       classifySyntaxChar,
@@ -3884,6 +4205,7 @@
     drillSpan: null,
     drillBaselineAttempt: null,
     lastAttemptDelta: null,
+    latestSameLineRetry: null,
     samplePreviewActive: Boolean(previewMode),
     localInteractiveSession: false,
     clearEpoch: 0,
@@ -4123,7 +4445,9 @@
     attemptDeltaGrid: document.getElementById('attemptDeltaGrid'),
     proofPanel: document.getElementById('proofPanel'),
     proofSameLineVal: document.getElementById('proofSameLineVal'),
+    proofSameLineCat: document.getElementById('proofSameLineCat'),
     proofSameLineMeta: document.getElementById('proofSameLineMeta'),
+    proofViewRetryBtn: document.getElementById('proofViewRetryBtn'),
     proofCheckLineVal: document.getElementById('proofCheckLineVal'),
     proofCheckLineMeta: document.getElementById('proofCheckLineMeta'),
     proofRetryCheckBtn: document.getElementById('proofRetryCheckBtn'),
@@ -4177,6 +4501,7 @@
     replayStartPatternDrillBtn: document.getElementById('replayStartPatternDrillBtn'),
     replayStartPatternDrillLabel: document.getElementById('replayStartPatternDrillLabel'),
     replayExportPatternBtn: document.getElementById('replayExportPatternBtn'),
+    replayExportPatternV1Btn: document.getElementById('replayExportPatternV1Btn'),
     replayImportPatternBtn: document.getElementById('replayImportPatternBtn'),
 
     patternDialog: document.getElementById('patternDialog'),
@@ -4201,6 +4526,7 @@
     startPatternDrillBtn: document.getElementById('startPatternDrillBtn'),
     startPatternDrillLabel: document.getElementById('startPatternDrillLabel'),
     exportPatternJsonBtn: document.getElementById('exportPatternJsonBtn'),
+    exportPatternV1Btn: document.getElementById('exportPatternV1Btn'),
     importPatternJsonBtn: document.getElementById('importPatternJsonBtn'),
     patternFileInput: document.getElementById('patternFileInput'),
 
@@ -5603,33 +5929,74 @@
           // Keep drill & separate check attempts strictly isolated from exported baseline counts
           app.drillPracticeProfile = mergePatternProfiles(app.drillPracticeProfile, runSyntaxProfile);
           const catKey = activeWeaknessDrill.category;
-          const prevRuns = Array.isArray(app.patternProgression.checkRuns[catKey])
-            ? app.patternProgression.checkRuns[catKey]
-            : [];
-          app.patternProgression.checkRuns[catKey] = [
-            ...prevRuns,
-            {
-              typos: verRes.verification.typos,
-              opportunities: verRes.verification.opportunities,
-              errorRatePct: verRes.verification.errorRatePct,
-            },
-          ].slice(-MAX_PROGRESSION_RUNS);
-          const slotKey = getDrillSlotKey(
-            catKey,
-            activeWeaknessDrill.language || app.patternLanguage,
-            activeWeaknessDrill.depth || app.patternDepth
-          );
+          const langKey = activeWeaknessDrill.language || app.patternLanguage;
+          const depthKey = activeWeaknessDrill.depth || app.patternDepth;
+          const catIdx = Math.max(0, SYNTAX_CATEGORY_KEYS.indexOf(catKey));
+          const langIdx = Math.max(0, PATTERN_LANGUAGES.indexOf(langKey));
+          const depthIdx = Math.max(0, PATTERN_DEPTHS.indexOf(depthKey));
+          const bankUnseen =
+            MULTI_LANG_DRILL_BANK[catKey][langKey][depthKey].unseen || [];
+          const unseenBankSize = Math.max(1, bankUnseen.length);
+          const slotKey = getDrillSlotKey(catKey, langKey, depthKey);
           const curIdx = Number.isSafeInteger(app.patternProgression.nextCheckIndex[slotKey])
             ? app.patternProgression.nextCheckIndex[slotKey]
             : activeWeaknessDrill.pack && typeof activeWeaknessDrill.pack.checkIndexUsed === 'number'
               ? activeWeaknessDrill.pack.checkIndexUsed
               : 0;
+          const promptIdx =
+            activeWeaknessDrill.pack && Number.isSafeInteger(activeWeaknessDrill.pack.promptIdx)
+              ? activeWeaknessDrill.pack.promptIdx
+              : curIdx % unseenBankSize;
+          const prevRuns = Array.isArray(app.patternProgression.checkRuns[catKey])
+            ? app.patternProgression.checkRuns[catKey]
+            : [];
+          const alreadyInRuns = prevRuns.some(
+            (r) =>
+              isFullPromptMetaRun(r) &&
+              r.langIdx === langIdx &&
+              r.depthIdx === depthIdx &&
+              r.catIdx === catIdx &&
+              r.promptIdx === promptIdx
+          );
+          const isReview = alreadyInRuns || curIdx >= unseenBankSize;
+          const postWithheldRetry = Boolean(activeWeaknessDrill.hadWithheldOnCheckPrompt);
+
+          verRes.langIdx = langIdx;
+          verRes.depthIdx = depthIdx;
+          verRes.catIdx = catIdx;
+          verRes.promptIdx = promptIdx;
+          verRes.isReview = isReview;
+          verRes.postWithheldRetry = postWithheldRetry;
+
+          app.patternProgression.checkRuns[catKey] = [
+            ...prevRuns,
+            {
+              langIdx,
+              depthIdx,
+              catIdx,
+              promptIdx,
+              missed: verRes.verification.typos,
+              opportunities: verRes.verification.opportunities,
+              baselineMissed: verRes.baseline.typos,
+              baselineOpportunities: verRes.baseline.opportunities,
+              isReview: isReview ? 1 : 0,
+              postWithheldRetry: postWithheldRetry ? 1 : 0,
+            },
+          ].slice(-MAX_PROGRESSION_RUNS);
           app.patternProgression.nextCheckIndex[slotKey] = (curIdx + 1) % 1000;
           app.weaknessDrillSession = null;
-          verificationOutcomeToast = `Separate Check Line: ${verRes.outcomeLabel}`;
+          verificationOutcomeToast = isReview
+            ? `Review Check Line (already seen): ${verRes.outcomeLabel}`
+            : postWithheldRetry
+              ? `Repeat Check Line (after withheld): ${verRes.outcomeLabel}`
+              : `Separate Check Line: ${verRes.outcomeLabel}`;
         } else if (verRes && verRes.status === 'multi_char_withheld') {
           // Multi-char input NEVER earns Improved and NEVER updates baseline/trend; offer direct retry
-          app.weaknessDrillSession = { ...activeWeaknessDrill, stepIndex: 3 };
+          app.weaknessDrillSession = {
+            ...activeWeaknessDrill,
+            stepIndex: 3,
+            hadWithheldOnCheckPrompt: true,
+          };
           verificationOutcomeToast = verRes.summaryText;
         } else if (verRes && verRes.status === 'insufficient_sample' && lineCompletion.valid) {
           // Manual practice check line completed cleanly with <3 baseline opps or <2 baseline typos
@@ -5705,6 +6072,14 @@
     // Append to 5-sprint transient RAM history rail (never written to disk)
     app.sprintCounter += 1;
     model.sprintNumber = app.sprintCounter;
+    if (model.attemptDelta && model.attemptDelta.comparable === true) {
+      app.latestSameLineRetry = {
+        sprintId: model.sprintNumber,
+        model,
+        delta: model.attemptDelta,
+        sourceLabel: `Replay #${model.sprintNumber}`,
+      };
+    }
     app.ramHistory.push({
       id: app.sprintCounter,
       model,
@@ -6135,6 +6510,7 @@
     app.drillSpan = null;
     app.drillBaselineAttempt = null;
     app.lastAttemptDelta = null;
+    app.latestSameLineRetry = null;
     app.activeRoughPhrase = null;
     app.customText = '';
     app.customParsed = null;
@@ -6207,6 +6583,11 @@
     if (dom.attemptDeltaScopeNote) dom.attemptDeltaScopeNote.textContent = '';
     if (dom.jumpOverlapBtn) dom.jumpOverlapBtn.hidden = true;
     if (dom.proofPanel) dom.proofPanel.hidden = true;
+    if (dom.proofSameLineCat) {
+      dom.proofSameLineCat.hidden = true;
+      dom.proofSameLineCat.textContent = '';
+    }
+    if (dom.proofViewRetryBtn) dom.proofViewRetryBtn.hidden = true;
     if (dom.proofRetryCheckBtn) dom.proofRetryCheckBtn.hidden = true;
     if (dom.weaknessCard) dom.weaknessCard.hidden = true;
     if (dom.weaknessVerdictBox) {
@@ -7668,6 +8049,22 @@
     renderProofPanel(model);
   }
 
+  function jumpToPinnedSameLineRetry() {
+    const pinned = app.latestSameLineRetry;
+    if (!pinned || !pinned.model) return;
+    stopReplayPlayback();
+    const histIdx = app.ramHistory.findIndex((entry) => entry && entry.id === pinned.sprintId);
+    const targetModel = histIdx >= 0 ? app.ramHistory[histIdx].model : pinned.model;
+    app.activeHistoryIdx = histIdx;
+    app.replayModel = targetModel;
+    app.scrubTimeSec = targetModel.initialScrubTimeSec;
+    renderReplayHeaderAndInsights(targetModel);
+    renderDrillAndDeltaSection(targetModel);
+    renderRamHistoryRail();
+    drawReplayCanvas(false);
+    showToast(`Viewing Same-Line Retry (${pinned.sourceLabel})`);
+  }
+
   function renderProofPanel(model) {
     if (!dom.proofPanel) return;
     const hasStats = hasAnyWeaknessStats(app.weaknessProfile);
@@ -7676,6 +8073,7 @@
       model &&
         !(previewMode && app.samplePreviewActive && !hasStats && !hasProg && !app.verificationResult) &&
         (model.attemptDelta ||
+          app.latestSameLineRetry ||
           model.isLinePracticeAttempt1 ||
           model.isWeaknessDrill ||
           app.verificationResult ||
@@ -7686,55 +8084,142 @@
     dom.proofPanel.hidden = !showProof;
     if (!showProof) return;
 
-    // Column 1: Same-Line Retry (identical span)
-    const delta = model && model.attemptDelta ? model.attemptDelta : null;
+    // Column 1: Same-Line Retry (total typos & category-specific misses strictly separated; pinned across Replay views)
+    const ownDelta = model && model.attemptDelta ? model.attemptDelta : null;
+    const pinned = app.latestSameLineRetry || null;
+    const usePinnedFromOtherView = Boolean(
+      !ownDelta &&
+        pinned &&
+        pinned.delta &&
+        (!model ||
+          !model.isLinePracticeAttempt1 ||
+          (typeof model.sprintNumber === 'number' && model.sprintNumber < pinned.sprintId))
+    );
+    const activeDelta = ownDelta || (usePinnedFromOtherView ? pinned.delta : null);
+    const activeSprintId = ownDelta
+      ? (model && model.sprintNumber) || null
+      : usePinnedFromOtherView
+        ? pinned.sprintId
+        : null;
+
     if (dom.proofSameLineVal && dom.proofSameLineMeta) {
-      if (delta && delta.comparable === false) {
-        const a2 = delta.attempt2 || { completedChars: 0, expectedChars: 0 };
+      if (activeDelta && activeDelta.comparable === false) {
+        const a2 = activeDelta.attempt2 || { completedChars: 0, expectedChars: 0 };
         dom.proofSameLineVal.textContent = `Incomplete (${a2.completedChars}/${a2.expectedChars} chars)`;
+        if (dom.proofSameLineCat) {
+          dom.proofSameLineCat.hidden = true;
+          dom.proofSameLineCat.textContent = '';
+        }
         dom.proofSameLineMeta.textContent = 'Finish 100% of the identical span to compare';
-      } else if (delta && delta.typos) {
-        const spanChars = delta.spanRange ? delta.spanRange.charLength : 0;
-        let denomPart = `${delta.typos.from} → ${delta.typos.to} typos`;
-        if (model && model.passageText) {
-          const lineStats = analyzeRunSyntaxStats(model.passageText, model.keyTimeline, model.typos);
-          const parenOpps = lineStats.categories.parentheses.opportunities;
-          if (parenOpps > 0 && delta.typos.from <= parenOpps && delta.typos.to <= parenOpps) {
-            denomPart = `${delta.typos.from}/${parenOpps} → ${delta.typos.to}/${parenOpps}`;
+        if (dom.proofViewRetryBtn) {
+          if (pinned && (!model || model.sprintNumber !== pinned.sprintId)) {
+            dom.proofViewRetryBtn.hidden = false;
+            dom.proofViewRetryBtn.textContent = `View Retry (#${pinned.sprintId})`;
+          } else {
+            dom.proofViewRetryBtn.hidden = true;
           }
         }
-        dom.proofSameLineVal.textContent = `${denomPart}${spanChars ? ` · ${spanChars} chars` : ''}`;
-        dom.proofSameLineMeta.textContent = delta.speedWithheld
-          ? 'Identical span · Speed withheld (multi-char input)'
-          : 'Identical span memory check';
+      } else if (activeDelta && activeDelta.typos) {
+        const spanChars = activeDelta.spanRange ? activeDelta.spanRange.charLength : 0;
+        dom.proofSameLineVal.textContent = `Total Typos: ${activeDelta.typos.from} → ${activeDelta.typos.to}${spanChars ? ` · ${spanChars} chars` : ''}`;
+        const primaryCat = pickPrimarySameLineCategory(activeDelta.syntaxCategories);
+        if (dom.proofSameLineCat) {
+          if (primaryCat) {
+            dom.proofSameLineCat.hidden = false;
+            dom.proofSameLineCat.textContent = `${primaryCat.shortLabel}: ${primaryCat.from}/${primaryCat.opportunities} → ${primaryCat.to}/${primaryCat.opportunities}`;
+          } else {
+            dom.proofSameLineCat.hidden = true;
+            dom.proofSameLineCat.textContent = '';
+          }
+        }
+        const sourcePrefix = usePinnedFromOtherView
+          ? `Pinned from Replay #${activeSprintId} · `
+          : activeSprintId
+            ? `Replay #${activeSprintId} · `
+            : '';
+        const withheldLabel =
+          activeDelta.speedWithheldReason &&
+          activeDelta.speedWithheldReason.toLowerCase().includes('multi-char')
+            ? 'Speed withheld (multi-char input)'
+            : 'Speed withheld (burst input)';
+        dom.proofSameLineMeta.textContent = activeDelta.speedWithheld
+          ? `${sourcePrefix}${withheldLabel}`
+          : `${sourcePrefix}Identical span memory check`;
+        if (dom.proofViewRetryBtn) {
+          if (usePinnedFromOtherView && pinned) {
+            dom.proofViewRetryBtn.hidden = false;
+            dom.proofViewRetryBtn.textContent = `View Retry (#${pinned.sprintId})`;
+          } else {
+            dom.proofViewRetryBtn.hidden = true;
+          }
+        }
       } else if (model && model.isLinePracticeAttempt1) {
         const lineStats = analyzeRunSyntaxStats(model.passageText, model.keyTimeline, model.typos);
-        const pOpps = lineStats.categories.parentheses.opportunities;
-        const pTyps = lineStats.categories.parentheses.typos;
-        dom.proofSameLineVal.textContent =
-          pOpps > 0
-            ? `Attempt 1: ${pTyps}/${pOpps} parens (${model.typos.length} ${model.typos.length === 1 ? 'typo' : 'typos'})`
-            : `Attempt 1: ${model.typos.length} ${model.typos.length === 1 ? 'typo' : 'typos'}`;
+        const catMap = {};
+        for (const k of SYNTAX_CATEGORY_KEYS) {
+          catMap[k] = {
+            opportunities: lineStats.categories[k].opportunities,
+            from: lineStats.categories[k].typos,
+            to: 0,
+          };
+        }
+        const primaryCat = pickPrimarySameLineCategory(catMap);
+        const spanLen = typeof model.passageText === 'string' ? model.passageText.length : 0;
+        dom.proofSameLineVal.textContent = `Attempt 1 · Total Typos: ${model.typos.length}${spanLen ? ` · ${spanLen} chars` : ''}`;
+        if (dom.proofSameLineCat) {
+          if (primaryCat) {
+            dom.proofSameLineCat.hidden = false;
+            dom.proofSameLineCat.textContent = `${primaryCat.shortLabel}: ${primaryCat.from}/${primaryCat.opportunities}`;
+          } else {
+            dom.proofSameLineCat.hidden = true;
+            dom.proofSameLineCat.textContent = '';
+          }
+        }
         dom.proofSameLineMeta.textContent = 'Run Attempt 2 on this exact span to verify';
+        if (dom.proofViewRetryBtn) {
+          if (pinned) {
+            dom.proofViewRetryBtn.hidden = false;
+            dom.proofViewRetryBtn.textContent = `View Retry (#${pinned.sprintId})`;
+          } else {
+            dom.proofViewRetryBtn.hidden = true;
+          }
+        }
       } else {
         dom.proofSameLineVal.textContent = 'Not run yet';
+        if (dom.proofSameLineCat) {
+          dom.proofSameLineCat.hidden = true;
+          dom.proofSameLineCat.textContent = '';
+        }
         dom.proofSameLineMeta.textContent = 'Click Drill Rough Phrase for an identical-span retry';
+        if (dom.proofViewRetryBtn) dom.proofViewRetryBtn.hidden = true;
       }
     }
 
-    // Column 2: Unseen Check Line (strictly separated from same-line memory)
+    // Column 2: Unseen Check Line (unique prompt-ID tracked; strictly separated from same-line memory)
     const ver = app.verificationResult;
     if (dom.proofCheckLineVal && dom.proofCheckLineMeta) {
       if (ver && ver.comparable === true) {
-        dom.proofCheckLineVal.textContent = `This check line: ${ver.verification.typos}/${ver.verification.opportunities} (${ver.verification.errorRatePct.toFixed(1)}%) vs Baseline ${ver.baseline.typos}/${ver.baseline.opportunities} (${ver.baseline.errorRatePct.toFixed(1)}%)`;
+        const titleNote = ver.isReview ? ' (Review)' : '';
+        dom.proofCheckLineVal.textContent = `This check line${titleNote}: ${ver.verification.typos}/${ver.verification.opportunities} (${ver.verification.errorRatePct.toFixed(1)}%) vs Baseline ${ver.baseline.typos}/${ver.baseline.opportunities} (${ver.baseline.errorRatePct.toFixed(1)}%)`;
         const catRuns = Array.isArray(app.patternProgression.checkRuns[ver.category])
           ? app.patternProgression.checkRuns[ver.category]
           : [];
-        const passedIndependent = catRuns.filter((r) => r.errorRatePct < ver.baseline.errorRatePct).length;
-        dom.proofCheckLineMeta.textContent =
-          passedIndependent >= 2
-            ? `${passedIndependent} independent check lines improved vs baseline`
-            : 'Single check line only — pass >=2 independent check lines before claiming durable transfer';
+        const progSummary = summarizeCheckProgression(catRuns);
+        const caveats = [];
+        if (ver.isReview) caveats.push('Review run (already seen)');
+        if (ver.postWithheldRetry) caveats.push('Repeat after withheld — not first-sight');
+        const caveatPrefix = caveats.length > 0 ? `${caveats.join(' · ')} · ` : '';
+
+        if (progSummary.hasLegacyRunsWithoutPromptMeta) {
+          dom.proofCheckLineMeta.textContent = `${caveatPrefix}${progSummary.totalRuns} check ${progSummary.totalRuns === 1 ? 'run' : 'runs'} logged (${ver.verification.errorRatePct.toFixed(1)}% latest) · imported history lacks prompt IDs`;
+        } else if (caveats.length > 0) {
+          dom.proofCheckLineMeta.textContent = `${caveatPrefix}${progSummary.independentImprovedCount} independent check ${progSummary.independentImprovedCount === 1 ? 'line' : 'lines'} improved vs baseline`;
+        } else if (progSummary.independentImprovedCount >= 2) {
+          dom.proofCheckLineMeta.textContent = `${progSummary.independentImprovedCount} independent check lines improved vs baseline`;
+        } else {
+          dom.proofCheckLineMeta.textContent =
+            'Single check line only — pass >=2 independent check lines before claiming durable transfer';
+        }
         if (dom.proofRetryCheckBtn) dom.proofRetryCheckBtn.hidden = true;
       } else if (ver && ver.status === 'multi_char_withheld') {
         dom.proofCheckLineVal.textContent = 'Check withheld (multi-char input)';
@@ -7751,7 +8236,7 @@
       }
     }
 
-    // Column 3: Multi-Session Return (cross-session progression count & non-repeating check cursor)
+    // Column 3: Multi-Session Return (cross-session progression count, unique prompt IDs & non-repeating cursor)
     if (dom.proofMultiSessionVal && dom.proofMultiSessionMeta) {
       const evalRes = getActiveWeaknessEval();
       const focusCat =
@@ -7759,18 +8244,45 @@
         app.selectedPatternCategory ||
         evalRes.recommendedCategory ||
         'parentheses';
-      const slotKey = getDrillSlotKey(focusCat, app.patternLanguage, app.patternDepth);
-      const totalRuns = Object.values(app.patternProgression.checkRuns || {}).reduce(
-        (sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0),
-        0
+      const allRuns = Object.values(app.patternProgression.checkRuns || {}).flatMap((arr) =>
+        Array.isArray(arr) ? arr : []
       );
+      const totalRuns = allRuns.length;
+      const focusRuns = Array.isArray(app.patternProgression.checkRuns[focusCat])
+        ? app.patternProgression.checkRuns[focusCat]
+        : [];
+      const focusSummary = summarizeCheckProgression(focusRuns);
+      const allSummary = summarizeCheckProgression(allRuns);
       const nextCursor = getNextCheckIndexFor(focusCat, app.patternLanguage, app.patternDepth);
       const langLabel = PATTERN_LANGUAGE_LABELS[app.patternLanguage] || 'TypeScript';
-      dom.proofMultiSessionVal.textContent = `${totalRuns} check ${totalRuns === 1 ? 'run' : 'runs'} · Next #${nextCursor + 1} (${langLabel})`;
-      dom.proofMultiSessionMeta.textContent =
-        app.importedPatternBaseline !== null
-          ? 'Imported baseline active · Export Pattern JSON to carry cursor to next session'
-          : 'Counts & check cursor only · 0 code, 0 timestamps, 0 auto disk writes';
+      const bankSize =
+        (MULTI_LANG_DRILL_BANK[focusCat] &&
+          MULTI_LANG_DRILL_BANK[focusCat][app.patternLanguage] &&
+          MULTI_LANG_DRILL_BANK[focusCat][app.patternLanguage][app.patternDepth] &&
+          MULTI_LANG_DRILL_BANK[focusCat][app.patternLanguage][app.patternDepth].unseen.length) ||
+        4;
+      const nextTag = nextCursor >= bankSize ? `${langLabel} · Review` : langLabel;
+
+      if (allSummary.hasLegacyRunsWithoutPromptMeta) {
+        const latestRun = focusRuns[focusRuns.length - 1] || allRuns[allRuns.length - 1] || null;
+        const latestPct = latestRun
+          ? computeRunErrorRatePct(getRunMissedCount(latestRun), latestRun.opportunities)
+          : null;
+        const rateSuffix = latestPct !== null ? ` (${latestPct.toFixed(1)}% latest)` : '';
+        dom.proofMultiSessionVal.textContent = `${totalRuns} check ${totalRuns === 1 ? 'run' : 'runs'}${rateSuffix} · Next #${nextCursor + 1} (${nextTag})`;
+        dom.proofMultiSessionMeta.textContent =
+          'Imported history lacks prompt IDs — run count & rate only (distinct checks unverified)';
+      } else {
+        const uniqueSuffix =
+          focusSummary.uniquePromptCount > 0
+            ? ` (${focusSummary.independentImprovedCount} unique)`
+            : '';
+        dom.proofMultiSessionVal.textContent = `${totalRuns} check ${totalRuns === 1 ? 'run' : 'runs'}${uniqueSuffix} · Next #${nextCursor + 1} (${nextTag})`;
+        dom.proofMultiSessionMeta.textContent =
+          app.importedPatternBaseline !== null
+            ? 'Imported baseline active · Export integer-only Pattern JSON to carry cursor'
+            : 'Integer counts & prompt IDs only · 0 floats, 0 code, 0 timestamps';
+      }
     }
   }
 
@@ -7973,33 +8485,48 @@
       return;
     }
     const meta = SYNTAX_CATEGORY_META[catKey] || { label: catKey };
-    const first = runs[0];
-    const last = runs[runs.length - 1];
-    const improving = last.errorRatePct < first.errorRatePct;
-    const worse = last.errorRatePct > first.errorRatePct;
+    const computedRuns = runs.map((r) => {
+      const missed = getRunMissedCount(r);
+      const pct = computeRunErrorRatePct(missed, r.opportunities);
+      return {
+        missed,
+        opportunities: r.opportunities,
+        pct,
+        isReview: r.isReview === 1,
+        postWithheldRetry: r.postWithheldRetry === 1,
+      };
+    });
+    const first = computedRuns[0];
+    const last = computedRuns[computedRuns.length - 1];
+    const improving = last.pct < first.pct;
+    const worse = last.pct > first.pct;
     const strokeCol = improving ? 'var(--olive)' : worse ? 'var(--gold)' : 'var(--ash)';
     const w = 220;
     const h = 34;
     const padX = 8;
     const padY = 6;
-    const maxRate = Math.max(25, ...runs.map((r) => r.errorRatePct));
-    const pts = runs.map((r, i) => {
-      const x = padX + (i / Math.max(1, runs.length - 1)) * (w - padX * 2);
-      const y = h - padY - (r.errorRatePct / maxRate) * (h - padY * 2);
+    const maxRate = Math.max(25, ...computedRuns.map((r) => r.pct));
+    const pts = computedRuns.map((r, i) => {
+      const x = padX + (i / Math.max(1, computedRuns.length - 1)) * (w - padX * 2);
+      const y = h - padY - (r.pct / maxRate) * (h - padY * 2);
       return { x, y, r };
     });
     const pathD = pts
       .map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
       .join(' ');
     const dots = pts
-      .map(
-        (p) =>
-          `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.8" fill="${strokeCol}"><title>${p.r.typos}/${p.r.opportunities} (${p.r.errorRatePct.toFixed(1)}%)</title></circle>`
-      )
+      .map((p) => {
+        const tag = p.r.isReview ? ' · Review' : p.r.postWithheldRetry ? ' · Repeat' : '';
+        return `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.8" fill="${strokeCol}"><title>${p.r.missed}/${p.r.opportunities} (${p.r.pct.toFixed(1)}%${tag})</title></circle>`;
+      })
       .join('');
-    const labels = runs
-      .map((r, i) => `#${i + 1}: ${r.typos}/${r.opportunities} (${r.errorRatePct.toFixed(1)}%)`)
-      .join(' → ');
+    const displayStartIdx = Math.max(0, computedRuns.length - 5);
+    const labelItems = computedRuns.slice(displayStartIdx).map((r, idx) => {
+      const runNum = displayStartIdx + idx + 1;
+      const tag = r.isReview ? ' (Review)' : r.postWithheldRetry ? ' (Repeat)' : '';
+      return `#${runNum}${tag}: ${r.missed}/${r.opportunities} (${r.pct.toFixed(1)}%)`;
+    });
+    const labels = (displayStartIdx > 0 ? '… → ' : '') + labelItems.join(' → ');
     containerEl.hidden = false;
     containerEl.innerHTML = `
       <div class="trend-meta">
@@ -8067,14 +8594,20 @@
     const dotCls =
       ver.outcome === 'improved' ? 'is-good' : ver.outcome === 'worse' ? 'is-worse' : '';
     const sign = ver.deltaPct > 0 ? '+' : '';
+    const titlePrefix = ver.isReview ? 'Separate Check Line (Review)' : 'Separate Check Line vs Baseline';
+    const caveats = [];
+    if (ver.isReview) caveats.push('Review run (already seen)');
+    if (ver.postWithheldRetry) caveats.push('Repeat after withheld — not first-sight');
+    const caveatHtml =
+      caveats.length > 0 ? ` · <strong>${escapeHtml(caveats.join(' · '))}</strong>` : '';
     return `
       <div class="weakness-verdict-head">
-        <span class="weakness-verdict-title"><span class="verdict-dot ${dotCls}" aria-hidden="true"></span>Separate Check Line vs Baseline · ${escapeHtml(ver.label)}</span>
+        <span class="weakness-verdict-title"><span class="verdict-dot ${dotCls}" aria-hidden="true"></span>${escapeHtml(titlePrefix)} · ${escapeHtml(ver.label)}</span>
         <span class="weakness-verdict-badge ${badgeCls}">${escapeHtml(ver.outcomeLabel)} (${sign}${ver.deltaPct.toFixed(1)} pts)</span>
       </div>
       <div class="weakness-verdict-detail">
         This check line: <strong>${ver.verification.errorRatePct.toFixed(1)}% (${ver.verification.typos}/${ver.verification.opportunities})</strong> vs
-        Baseline: ${ver.baseline.errorRatePct.toFixed(1)}% (${ver.baseline.typos}/${ver.baseline.opportunities})
+        Baseline: ${ver.baseline.errorRatePct.toFixed(1)}% (${ver.baseline.typos}/${ver.baseline.opportunities})${caveatHtml}
       </div>
     `;
   }
@@ -8253,10 +8786,14 @@
                 seed: app.patternSeed,
               });
         if (previewPack) {
+          const isNextReview = nextCheckIdx >= (previewPack.unseenBankSize || 4);
+          const checkLineLabel = isNextReview
+            ? `Review Check Line #${nextCheckIdx + 1} (already seen) · ${previewPack.languageLabel} (${previewPack.depth}) — revealed at Step 4`
+            : `Separate Check Line #${nextCheckIdx + 1} · ${previewPack.languageLabel} (${previewPack.depth}) — revealed at Step 4`;
           dom.dialogDrillPreview.hidden = false;
           dom.dialogDrillPreview.innerHTML = [
             ...previewPack.drillLines.map((line) => `<li>${escapeHtml(line)}</li>`),
-            `<li class="is-unseen-mask">Separate Check Line #${nextCheckIdx + 1} · ${escapeHtml(previewPack.languageLabel)} (${escapeHtml(previewPack.depth)}) — revealed at Step 4</li>`,
+            `<li class="is-unseen-mask">${escapeHtml(checkLineLabel)}</li>`,
           ].join('');
         } else {
           dom.dialogDrillPreview.hidden = true;
@@ -8390,18 +8927,29 @@
     startOrContinueWeaknessDrill();
   }
 
-  function exportPatternProfileJson() {
-    const payload = buildPatternExportPayload(app.weaknessProfile, app.patternProgression);
+  function exportPatternProfileJson(options = {}) {
+    const countsOnly = Boolean(options && options.countsOnly === true);
+    const payload = buildPatternExportPayload(
+      app.weaknessProfile,
+      countsOnly ? null : app.patternProgression,
+      { countsOnly }
+    );
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
       type: 'application/json',
     });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'keycadence-syntax-patterns.json';
+    a.download = countsOnly
+      ? 'keycadence-syntax-patterns-v1.json'
+      : 'keycadence-syntax-patterns.json';
     a.click();
     URL.revokeObjectURL(url);
-    showToast('Exported strict pattern-only JSON (counts & cursor only — 0 code, keys, or biometrics)');
+    showToast(
+      countsOnly
+        ? 'Exported Schema v1 counts-only JSON (compatible with strict v1.0–v1.3 validators)'
+        : 'Exported integer-only Pattern JSON (counts & prompt IDs only — 0 floats, code, or biometrics)'
+    );
     return true;
   }
 
@@ -9555,6 +10103,10 @@
     });
   }
 
+  if (dom.proofViewRetryBtn) {
+    dom.proofViewRetryBtn.addEventListener('click', jumpToPinnedSameLineRetry);
+  }
+
   if (dom.proofRetryCheckBtn) {
     dom.proofRetryCheckBtn.addEventListener('click', retryVerificationCheckLine);
   }
@@ -9806,10 +10358,16 @@
     dom.replayStartPatternDrillBtn.addEventListener('click', startOrContinueWeaknessDrill);
   }
   if (dom.exportPatternJsonBtn) {
-    dom.exportPatternJsonBtn.addEventListener('click', exportPatternProfileJson);
+    dom.exportPatternJsonBtn.addEventListener('click', () => exportPatternProfileJson());
+  }
+  if (dom.exportPatternV1Btn) {
+    dom.exportPatternV1Btn.addEventListener('click', () => exportPatternProfileJson({ countsOnly: true }));
   }
   if (dom.replayExportPatternBtn) {
-    dom.replayExportPatternBtn.addEventListener('click', exportPatternProfileJson);
+    dom.replayExportPatternBtn.addEventListener('click', () => exportPatternProfileJson());
+  }
+  if (dom.replayExportPatternV1Btn) {
+    dom.replayExportPatternV1Btn.addEventListener('click', () => exportPatternProfileJson({ countsOnly: true }));
   }
   const triggerPatternFileImport = () => {
     if (dom.patternFileInput) {
