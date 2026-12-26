@@ -3586,7 +3586,7 @@
       normalized.categories[catKey] = { opportunities: opp, typos: typ };
     }
 
-    // Optional additive integer-only progression (reads v1.0-v1.6; exports strict integers only)
+    // Optional additive integer-only progression (reads v1.1-v1.7; exports strict integers only)
     const normalizedProgression = createEmptyProgression();
     if (Object.prototype.hasOwnProperty.call(parsed, 'progression')) {
       const prog = parsed.progression;
@@ -9128,7 +9128,7 @@
     URL.revokeObjectURL(url);
     showToast(
       countsOnly
-        ? 'Exported Schema v1 counts-only JSON (compatible with strict v1.0–v1.3 validators)'
+        ? 'Exported Schema v1 counts-only JSON (compatible with strict v1.1–v1.3 validators)'
         : 'Exported integer-only Pattern JSON (counts & prompt IDs only — 0 floats, code, or biometrics)'
     );
     return true;
