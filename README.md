@@ -17,7 +17,7 @@ KeyCadence is a local-first desktop typing studio powered by the [Presage SmartS
 Requires **Node.js 20+**. Launch the zero-dependency local studio offline without installing the native SDK or consuming session credits:
 
 ```sh
-git clone https://github.com/needpair/keycadence.git
+git clone https://github.com/janitestkr-collab/keycadence.git
 cd keycadence
 npm run start:offline
 ```
