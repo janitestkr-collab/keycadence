@@ -1931,6 +1931,7 @@
   const PATTERN_DEPTH_SET = new Set(PATTERN_DEPTHS);
   const PATTERN_SCHEMA_VERSION = 1;
   const MAX_PROGRESSION_RUNS = 8;
+  const MAX_WITHHELD_PROMPT_KEYS = 192;
   const MIN_RECOMMEND_OPPORTUNITIES = 3;
   const MIN_RECOMMEND_TYPOS = 2;
 
@@ -2775,7 +2776,71 @@
   });
 
   function createEmptyProgression() {
-    return { checkRuns: {}, nextCheckIndex: {} };
+    return { checkRuns: {}, nextCheckIndex: {}, withheldPromptKeys: [] };
+  }
+
+  function isValidWithheldPromptKey(tuple) {
+    if (!Array.isArray(tuple) || tuple.length !== 4) return false;
+    const [langIdx, depthIdx, catIdx, promptIdx] = tuple;
+    if (
+      typeof langIdx !== 'number' ||
+      !Number.isSafeInteger(langIdx) ||
+      langIdx < 0 ||
+      langIdx >= PATTERN_LANGUAGES.length ||
+      typeof depthIdx !== 'number' ||
+      !Number.isSafeInteger(depthIdx) ||
+      depthIdx < 0 ||
+      depthIdx >= PATTERN_DEPTHS.length ||
+      typeof catIdx !== 'number' ||
+      !Number.isSafeInteger(catIdx) ||
+      catIdx < 0 ||
+      catIdx >= SYNTAX_CATEGORY_KEYS.length ||
+      typeof promptIdx !== 'number' ||
+      !Number.isSafeInteger(promptIdx) ||
+      promptIdx < 0
+    ) {
+      return false;
+    }
+    const bank =
+      MULTI_LANG_DRILL_BANK[SYNTAX_CATEGORY_KEYS[catIdx]][PATTERN_LANGUAGES[langIdx]][
+        PATTERN_DEPTHS[depthIdx]
+      ];
+    const maxPrompts = bank && Array.isArray(bank.unseen) ? bank.unseen.length : 0;
+    return promptIdx < maxPrompts;
+  }
+
+  function normalizeWithheldPromptKeys(list) {
+    if (!Array.isArray(list) || list.length === 0) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of list) {
+      if (!isValidWithheldPromptKey(item)) continue;
+      const sig = `${item[0]}:${item[1]}:${item[2]}:${item[3]}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      out.push([item[0], item[1], item[2], item[3]]);
+      if (out.length >= MAX_WITHHELD_PROMPT_KEYS) break;
+    }
+    return out;
+  }
+
+  function hasWithheldPromptKey(list, langIdx, depthIdx, catIdx, promptIdx) {
+    if (!Array.isArray(list) || list.length === 0) return false;
+    return list.some(
+      (k) =>
+        Array.isArray(k) &&
+        k.length === 4 &&
+        k[0] === langIdx &&
+        k[1] === depthIdx &&
+        k[2] === catIdx &&
+        k[3] === promptIdx
+    );
+  }
+
+  function addWithheldPromptKey(list, langIdx, depthIdx, catIdx, promptIdx) {
+    const tuple = [langIdx, depthIdx, catIdx, promptIdx];
+    if (!isValidWithheldPromptKey(tuple)) return normalizeWithheldPromptKeys(list);
+    return normalizeWithheldPromptKeys([...(Array.isArray(list) ? list : []), tuple]);
   }
 
   function getDrillSlotKey(category, language = 'typescript', depth = 'standard') {
@@ -2927,9 +2992,14 @@
     return candidates[0];
   }
 
-  function cloneProgression(progression) {
+  function cloneProgression(progression, extraWithheldKeys = null) {
     const out = createEmptyProgression();
-    if (!progression || typeof progression !== 'object') return out;
+    if (!progression || typeof progression !== 'object') {
+      if (Array.isArray(extraWithheldKeys)) {
+        out.withheldPromptKeys = normalizeWithheldPromptKeys(extraWithheldKeys);
+      }
+      return out;
+    }
     if (progression.checkRuns && typeof progression.checkRuns === 'object') {
       for (const key of SYNTAX_CATEGORY_KEYS) {
         const list = progression.checkRuns[key];
@@ -2976,6 +3046,14 @@
         }
       }
     }
+    const mergedWithheld = [];
+    if (Array.isArray(progression.withheldPromptKeys)) {
+      mergedWithheld.push(...progression.withheldPromptKeys);
+    }
+    if (Array.isArray(extraWithheldKeys)) {
+      mergedWithheld.push(...extraWithheldKeys);
+    }
+    out.withheldPromptKeys = normalizeWithheldPromptKeys(mergedWithheld);
     return out;
   }
 
@@ -2989,7 +3067,10 @@
       progression.nextCheckIndex &&
         Object.values(progression.nextCheckIndex).some((v) => typeof v === 'number' && v > 0)
     );
-    return hasRuns || hasCursors;
+    const hasWithheld = Boolean(
+      Array.isArray(progression.withheldPromptKeys) && progression.withheldPromptKeys.length > 0
+    );
+    return hasRuns || hasCursors || hasWithheld;
   }
 
   function formatPatternShortfall(evalRes) {
@@ -3407,9 +3488,19 @@
     if (options && options.countsOnly === true) {
       return payload;
     }
-    const cleanProg = progression ? cloneProgression(progression) : null;
+    const extraWithheld =
+      options && Array.isArray(options.withheldPromptKeys) ? options.withheldPromptKeys : null;
+    const cleanProg =
+      progression || extraWithheld ? cloneProgression(progression, extraWithheld) : null;
     if (cleanProg && hasAnyProgression(cleanProg)) {
-      payload.progression = cleanProg;
+      const exportProg = {
+        checkRuns: cleanProg.checkRuns,
+        nextCheckIndex: cleanProg.nextCheckIndex,
+      };
+      if (cleanProg.withheldPromptKeys.length > 0) {
+        exportProg.withheldPromptKeys = cleanProg.withheldPromptKeys;
+      }
+      payload.progression = exportProg;
     }
     return payload;
   }
@@ -3495,14 +3586,14 @@
       normalized.categories[catKey] = { opportunities: opp, typos: typ };
     }
 
-    // Optional additive integer-only progression (reads v1.0-v1.5; exports strict integers only)
+    // Optional additive integer-only progression (reads v1.0-v1.6; exports strict integers only)
     const normalizedProgression = createEmptyProgression();
     if (Object.prototype.hasOwnProperty.call(parsed, 'progression')) {
       const prog = parsed.progression;
       if (!isPlainObject(prog)) {
         return { ok: false, error: '"progression" must be a plain object.' };
       }
-      const allowedProgKeys = new Set(['checkRuns', 'nextCheckIndex']);
+      const allowedProgKeys = new Set(['checkRuns', 'nextCheckIndex', 'withheldPromptKeys']);
       for (const pk of Object.keys(prog)) {
         if (!allowedProgKeys.has(pk)) {
           return { ok: false, error: `Rejected unknown field "${pk}" inside progression.` };
@@ -3657,6 +3748,40 @@
           }
           normalizedProgression.nextCheckIndex[nk] = nv;
         }
+      }
+      if (Object.prototype.hasOwnProperty.call(prog, 'withheldPromptKeys')) {
+        if (
+          !Array.isArray(prog.withheldPromptKeys) ||
+          prog.withheldPromptKeys.length > MAX_WITHHELD_PROMPT_KEYS
+        ) {
+          return {
+            ok: false,
+            error: `progression.withheldPromptKeys must be an array of at most ${MAX_WITHHELD_PROMPT_KEYS} integer tuples.`,
+          };
+        }
+        for (const tuple of prog.withheldPromptKeys) {
+          if (!Array.isArray(tuple) || tuple.length !== 4) {
+            return {
+              ok: false,
+              error: 'Each entry in progression.withheldPromptKeys must be a 4-integer [langIdx, depthIdx, catIdx, promptIdx] tuple.',
+            };
+          }
+          for (const v of tuple) {
+            if (typeof v !== 'number' || !Number.isSafeInteger(v)) {
+              return {
+                ok: false,
+                error: 'Every value in progression.withheldPromptKeys must be a strict integer.',
+              };
+            }
+          }
+          if (!isValidWithheldPromptKey(tuple)) {
+            return {
+              ok: false,
+              error: 'progression.withheldPromptKeys contains an out-of-bounds prompt key.',
+            };
+          }
+        }
+        normalizedProgression.withheldPromptKeys = normalizeWithheldPromptKeys(prog.withheldPromptKeys);
       }
     }
 
@@ -3870,6 +3995,10 @@
       createEmptyProgression,
       cloneProgression,
       hasAnyProgression,
+      isValidWithheldPromptKey,
+      normalizeWithheldPromptKeys,
+      hasWithheldPromptKey,
+      addWithheldPromptKey,
       computeRunErrorRatePct,
       isFullPromptMetaRun,
       summarizeCheckProgression,
@@ -4221,6 +4350,7 @@
     drillPracticeProfile: createEmptyPatternProfile(),
     importedPatternBaseline: null,
     patternProgression: createEmptyProgression(),
+    withheldPromptKeys: [],
     patternLanguage: 'typescript',
     patternDepth: 'standard',
     selectedPatternCategory: null,
@@ -5959,7 +6089,18 @@
               r.promptIdx === promptIdx
           );
           const isReview = alreadyInRuns || curIdx >= unseenBankSize;
-          const postWithheldRetry = Boolean(activeWeaknessDrill.hadWithheldOnCheckPrompt);
+          const wasWithheldPreviously =
+            hasWithheldPromptKey(app.withheldPromptKeys, langIdx, depthIdx, catIdx, promptIdx) ||
+            hasWithheldPromptKey(
+              app.patternProgression && app.patternProgression.withheldPromptKeys,
+              langIdx,
+              depthIdx,
+              catIdx,
+              promptIdx
+            );
+          const postWithheldRetry = Boolean(
+            activeWeaknessDrill.hadWithheldOnCheckPrompt || wasWithheldPreviously
+          );
 
           verRes.langIdx = langIdx;
           verRes.depthIdx = depthIdx;
@@ -5991,7 +6132,41 @@
               ? `Repeat Check Line (after withheld): ${verRes.outcomeLabel}`
               : `Separate Check Line: ${verRes.outcomeLabel}`;
         } else if (verRes && verRes.status === 'multi_char_withheld') {
-          // Multi-char input NEVER earns Improved and NEVER updates baseline/trend; offer direct retry
+          // Multi-char input NEVER earns Improved and NEVER updates baseline/trend/cursor;
+          // record strictly integer-only prompt key so retrying across sessions stays non-first-sight
+          const catKey = activeWeaknessDrill.category;
+          const langKey = activeWeaknessDrill.language || app.patternLanguage;
+          const depthKey = activeWeaknessDrill.depth || app.patternDepth;
+          const catIdx = Math.max(0, SYNTAX_CATEGORY_KEYS.indexOf(catKey));
+          const langIdx = Math.max(0, PATTERN_LANGUAGES.indexOf(langKey));
+          const depthIdx = Math.max(0, PATTERN_DEPTHS.indexOf(depthKey));
+          const bankUnseen =
+            (MULTI_LANG_DRILL_BANK[catKey] &&
+              MULTI_LANG_DRILL_BANK[catKey][langKey] &&
+              MULTI_LANG_DRILL_BANK[catKey][langKey][depthKey] &&
+              MULTI_LANG_DRILL_BANK[catKey][langKey][depthKey].unseen) ||
+            [];
+          const unseenBankSize = Math.max(1, bankUnseen.length);
+          const slotKey = getDrillSlotKey(catKey, langKey, depthKey);
+          const curIdx = Number.isSafeInteger(app.patternProgression.nextCheckIndex[slotKey])
+            ? app.patternProgression.nextCheckIndex[slotKey]
+            : activeWeaknessDrill.pack && typeof activeWeaknessDrill.pack.checkIndexUsed === 'number'
+              ? activeWeaknessDrill.pack.checkIndexUsed
+              : 0;
+          const promptIdx =
+            activeWeaknessDrill.pack && Number.isSafeInteger(activeWeaknessDrill.pack.promptIdx)
+              ? activeWeaknessDrill.pack.promptIdx
+              : curIdx % unseenBankSize;
+
+          app.withheldPromptKeys = addWithheldPromptKey(
+            app.withheldPromptKeys,
+            langIdx,
+            depthIdx,
+            catIdx,
+            promptIdx
+          );
+          app.patternProgression.withheldPromptKeys = app.withheldPromptKeys.map((k) => [...k]);
+
           app.weaknessDrillSession = {
             ...activeWeaknessDrill,
             stepIndex: 3,
@@ -6414,6 +6589,7 @@
         hasAnyWeaknessStats(app.weaknessProfile) ||
         hasAnyWeaknessStats(app.drillPracticeProfile) ||
         hasAnyProgression(app.patternProgression) ||
+        app.withheldPromptKeys.length > 0 ||
         app.importedPatternBaseline !== null ||
         app.drillBaselineAttempt !== null ||
         app.weaknessDrillSession !== null ||
@@ -6522,6 +6698,7 @@
     app.drillPracticeProfile = createEmptyPatternProfile();
     app.importedPatternBaseline = null;
     app.patternProgression = createEmptyProgression();
+    app.withheldPromptKeys = [];
     app.selectedPatternCategory = null;
     app.seenPassageTexts = new Set();
     app.weaknessDrillSession = null;
@@ -8216,6 +8393,8 @@
           dom.proofCheckLineMeta.textContent = `${caveatPrefix}${progSummary.independentImprovedCount} independent check ${progSummary.independentImprovedCount === 1 ? 'line' : 'lines'} improved vs baseline`;
         } else if (progSummary.independentImprovedCount >= 2) {
           dom.proofCheckLineMeta.textContent = `${progSummary.independentImprovedCount} independent check lines improved vs baseline`;
+        } else if (progSummary.uniquePromptCount >= 2) {
+          dom.proofCheckLineMeta.textContent = `${progSummary.uniquePromptCount} different lines run (${progSummary.independentImprovedCount} improved vs baseline)`;
         } else {
           dom.proofCheckLineMeta.textContent =
             'Single check line only — pass >=2 independent check lines before claiming durable transfer';
@@ -8273,11 +8452,13 @@
         dom.proofMultiSessionMeta.textContent =
           'Imported history lacks prompt IDs — run count & rate only (distinct checks unverified)';
       } else {
-        const uniqueSuffix =
-          focusSummary.uniquePromptCount > 0
-            ? ` (${focusSummary.independentImprovedCount} unique)`
+        const countSummary = focusRuns.length > 0 ? focusSummary : allSummary;
+        const shownRunCount = focusRuns.length > 0 ? focusRuns.length : totalRuns;
+        const distinctSuffix =
+          countSummary.uniquePromptCount > 0
+            ? ` (${countSummary.uniquePromptCount} different ${countSummary.uniquePromptCount === 1 ? 'line' : 'lines'} · ${countSummary.independentImprovedCount} improved)`
             : '';
-        dom.proofMultiSessionVal.textContent = `${totalRuns} check ${totalRuns === 1 ? 'run' : 'runs'}${uniqueSuffix} · Next #${nextCursor + 1} (${nextTag})`;
+        dom.proofMultiSessionVal.textContent = `${shownRunCount} check ${shownRunCount === 1 ? 'run' : 'runs'}${distinctSuffix} · Next #${nextCursor + 1} (${nextTag})`;
         dom.proofMultiSessionMeta.textContent =
           app.importedPatternBaseline !== null
             ? 'Imported baseline active · Export integer-only Pattern JSON to carry cursor'
@@ -8932,7 +9113,7 @@
     const payload = buildPatternExportPayload(
       app.weaknessProfile,
       countsOnly ? null : app.patternProgression,
-      { countsOnly }
+      countsOnly ? { countsOnly: true } : { countsOnly: false, withheldPromptKeys: app.withheldPromptKeys }
     );
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
       type: 'application/json',
@@ -8968,6 +9149,7 @@
     app.sessionBaselineProfile = createEmptyPatternProfile();
     app.importedPatternBaseline = clonePatternProfile(res.profile);
     app.patternProgression = cloneProgression(res.progression);
+    app.withheldPromptKeys = normalizeWithheldPromptKeys(app.patternProgression.withheldPromptKeys);
     app.selectedPatternCategory = null;
     recomputeWeaknessProfile();
     app.weaknessDrillSession = null;

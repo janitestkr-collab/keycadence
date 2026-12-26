@@ -610,7 +610,7 @@
           <div class="ram-history-rail" id="ramHistoryRail" aria-label="In-memory sprint history" hidden>
             <span class="ram-kicker" id="ramHistoryCount">RAM HISTORY · 0/5</span>
             <div class="ram-chips" id="ramHistoryChips"></div>
-            <span class="ram-note">RAM only · 0 saved to disk · Esc stops camera</span>
+            <span class="ram-note">RAM only · 0 saved to disk · Esc requests camera stop</span>
           </div>
         </div>
       </section>
@@ -733,7 +733,7 @@
             </svg>
           </span>
           <div>
-            <strong>Esc stops camera</strong>
+            <strong>Esc requests camera stop</strong>
             <span>Esc requests camera stop · Clear wipes RAM.</span>
           </div>
         </li>
@@ -765,7 +765,7 @@
 
       <label class="consent-checkbox">
         <input type="checkbox" id="consentCheck" autofocus />
-        <span>I consent to local camera capture for this session and know <code>Esc</code> stops the camera anytime.</span>
+        <span>I consent to local camera capture for this session and know <code>Esc</code> requests camera stop anytime.</span>
       </label>
 
       <div class="camera-error-banner consent-error-banner" id="consentCameraError" role="alert" hidden>
@@ -947,7 +947,7 @@
       <input type="file" id="patternFileInput" accept=".json,application/json" hidden />
 
       <p class="dialog-scope">
-        Strict integer-only JSON (<code>schemaVersion: 1</code> + optional integer-only progression): reads v1.0–v1.5 seamlessly · 0 floats, code, keys, timestamps, IDs, biometrics, or auto disk writes.
+        Strict integer-only JSON (<code>schemaVersion: 1</code> + optional integer-only progression): reads v1.0–v1.6 seamlessly · 0 floats, code, keys, timestamps, biometrics, or auto disk writes; no personal identifiers.
         <button type="button" class="compat-link-btn" id="exportPatternV1Btn">Export Schema v1 (Counts Only)</button>
       </p>
     </div>

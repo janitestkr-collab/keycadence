@@ -1040,7 +1040,8 @@ test('Honest Clear wipes Custom text + preview RAM runs (0 fetches), hides dupli
   assert.equal(consentVm.getEl('confirmCameraBtn').disabled, true);
 
   const indexHtml = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
-  assert.ok(indexHtml.includes('Esc stops camera'), 'Consent must clarify Esc stops camera');
+  assert.ok(indexHtml.includes('Esc requests camera stop'), 'Consent must clarify Esc requests camera stop');
+  assert.equal(indexHtml.includes('Esc stops'), false, 'index.html must never overstate Esc stops');
   assert.equal(indexHtml.includes('Bounded release + RAM clear'), false, 'Consent must not conflate Esc with RAM clear');
 
   // 2. Preview Replay hides duplicate footer buttons, enables Clear after local run/custom, and wipes both cleanly with 0 fetches
@@ -2559,7 +2560,7 @@ test('v1.5 P1-2: 5 consecutive fresh sessions count 4 unique independent checks 
       assert.ok(meta5.includes('4 independent check lines improved'), `Run #5 must report 4 independent check lines, got: ${meta5}`);
       assert.equal(meta5.includes('5 independent'), false, `Run #5 must NEVER claim 5 independent check lines, got: ${meta5}`);
       assert.ok(vmEnv.getEl('weaknessVerdictBox').innerHTML.includes('Review run (already seen)'));
-      assert.ok(vmEnv.getEl('proofMultiSessionVal').textContent.includes('4 unique'));
+      assert.ok(vmEnv.getEl('proofMultiSessionVal').textContent.includes('4 different lines · 4 improved'));
     }
   }
 
@@ -2755,6 +2756,308 @@ test('v1.5 P2-4: Exported Pattern JSON is recursively strict integer-only (0 flo
   const indexHtml = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
   assert.ok(indexHtml.includes('Esc requests camera stop · Clear wipes RAM.'), 'Consent 4th tile must accurately state Esc requests camera stop · Clear wipes RAM.');
   assert.equal(indexHtml.includes('Hardware release anytime'), false, 'Consent 4th tile must not overclaim Hardware release anytime');
+  assert.equal(indexHtml.includes('Esc stops'), false, 'index.html must use Esc requests camera stop everywhere');
+  assert.ok(indexHtml.includes('no personal identifiers'), 'Pattern scope must clarify no personal identifiers');
+});
+
+test('v1.6 P1-1: Withheld prompt keys persist across sessions (both insertText & insertReplacementText), tag retry as Repeat after withheld (0 independent improved), increment to 1 on next unseen prompt, keep Counts Only v1.3-clean, and emit strict integers only', async () => {
+  function assertStrictIntegersOnly(node, keyPath = 'root') {
+    if (typeof node === 'number') {
+      assert.equal(Number.isInteger(node), true, `Non-integer number ${node} at ${keyPath}`);
+      return;
+    }
+    if (Array.isArray(node)) {
+      node.forEach((item, idx) => assertStrictIntegersOnly(item, `${keyPath}[${idx}]`));
+      return;
+    }
+    if (node && typeof node === 'object') {
+      for (const [k, v] of Object.entries(node)) {
+        assert.notEqual(k, 'errorRatePct', `Floating-point key errorRatePct must NEVER be exported (${keyPath}.${k})`);
+        assertStrictIntegersOnly(v, `${keyPath}.${k}`);
+      }
+    }
+  }
+
+  const base4of8 = JSON.stringify({
+    schemaVersion: 1,
+    categories: {
+      parentheses: { opportunities: 8, typos: 4 },
+      braces: { opportunities: 0, typos: 0 },
+      brackets: { opportunities: 0, typos: 0 },
+      arrows_ops: { opportunities: 0, typos: 0 },
+      colons_semicolons: { opportunities: 0, typos: 0 },
+      quotes: { opportunities: 0, typos: 0 },
+    },
+  });
+
+  // Validate withheldPromptKeys rejection on malformed inputs
+  assert.equal(
+    validatePatternProfileJson(
+      JSON.stringify({
+        ...JSON.parse(base4of8),
+        progression: { checkRuns: {}, nextCheckIndex: {}, withheldPromptKeys: [[0, 0, 0, 99]] },
+      })
+    ).ok,
+    false,
+    'Validator must reject out-of-bounds withheldPromptKeys'
+  );
+  assert.equal(
+    validatePatternProfileJson(
+      JSON.stringify({
+        ...JSON.parse(base4of8),
+        progression: { checkRuns: {}, nextCheckIndex: {}, withheldPromptKeys: [[0, 0, 0, 0.5]] },
+      })
+    ).ok,
+    false,
+    'Validator must reject non-integer withheldPromptKeys'
+  );
+
+  for (const inputType of ['insertText', 'insertReplacementText']) {
+    // VM 1: Import 4/8 -> run 3 drill lines -> multi-char burst on Check Line #1 -> IMMEDIATELY export standard + Counts Only JSON
+    let now1 = 500000;
+    const vm1 = createStudioVm({ perfNowFn: () => now1 });
+    await vm1.flushMicrotasks();
+
+    const fi1 = vm1.getEl('patternFileInput');
+    fi1.files = [{ text: async () => base4of8 }];
+    fi1.dispatchEvent('change');
+    await vm1.flushMicrotasks();
+    await vm1.flushMicrotasks();
+
+    const pack0 = generateSyntaxDrillPack('parentheses', { language: 'typescript', depth: 'standard', checkIndex: 0 });
+    vm1.getEl('startPatternDrillBtn').click();
+    for (let step = 0; step < 3; step++) {
+      const line = pack0.drillLines[step];
+      for (let i = 0; i < line.length; i++) {
+        now1 += 105;
+        vm1.win.dispatchEvent('keydown', { key: line[i], preventDefault() {} });
+      }
+      await vm1.flushMicrotasks();
+      await vm1.flushMicrotasks();
+      vm1.getEl('replayStartPatternDrillBtn').click();
+    }
+
+    // Trigger multi_char_withheld on Check Line #1 (9-char bursts)
+    const bridge1 = vm1.getEl('mobileInputBridge');
+    for (let offset = 0; offset < pack0.verificationLine.length; offset += 9) {
+      bridge1.dispatchEvent('beforeinput', {
+        inputType,
+        data: pack0.verificationLine.slice(offset, offset + 9),
+        preventDefault() {},
+      });
+    }
+    await vm1.flushMicrotasks();
+    await vm1.flushMicrotasks();
+    assert.ok(vm1.getEl('weaknessVerdictBox').innerHTML.includes('Check withheld'));
+
+    // Standard export MUST include progression.withheldPromptKeys: [[0,0,0,0]] even with empty checkRuns
+    vm1.getEl('replayExportPatternBtn').click();
+    const stdDl1 = vm1.createdDownloads[vm1.createdDownloads.length - 1];
+    const stdJson1 = vm1.blobStore.get(stdDl1.href);
+    const stdObj1 = JSON.parse(stdJson1);
+    assertStrictIntegersOnly(stdObj1);
+    assert.deepEqual(stdObj1.categories.parentheses, { opportunities: 8, typos: 4 });
+    assert.deepEqual(stdObj1.progression.checkRuns, {});
+    assert.deepEqual(stdObj1.progression.nextCheckIndex, {});
+    assert.deepEqual(stdObj1.progression.withheldPromptKeys, [[0, 0, 0, 0]]);
+    assert.equal(validatePatternProfileJson(stdJson1).ok, true);
+
+    // Counts Only export MUST omit progression & withheldPromptKeys completely (strict v1.3 compatibility!)
+    vm1.getEl('replayExportPatternV1Btn').click();
+    const v1Dl1 = vm1.createdDownloads[vm1.createdDownloads.length - 1];
+    const v1Obj1 = JSON.parse(vm1.blobStore.get(v1Dl1.href));
+    assert.deepEqual(Object.keys(v1Obj1).sort(), ['categories', 'schemaVersion']);
+    assertStrictIntegersOnly(v1Obj1);
+
+    // VM 2 (Fresh VM): Import stdJson1 -> run prompt #0 cleanly with single keystrokes (1/8)
+    let now2 = 520000;
+    const vm2 = createStudioVm({ perfNowFn: () => now2 });
+    await vm2.flushMicrotasks();
+    const fi2 = vm2.getEl('patternFileInput');
+    fi2.files = [{ text: async () => stdJson1 }];
+    fi2.dispatchEvent('change');
+    await vm2.flushMicrotasks();
+    await vm2.flushMicrotasks();
+
+    vm2.getEl('startPatternDrillBtn').click();
+    const steps2 = [...pack0.drillLines, pack0.verificationLine];
+    for (let step = 0; step < 4; step++) {
+      const line = steps2[step];
+      let madeTypo = false;
+      for (let i = 0; i < line.length; i++) {
+        now2 += 110;
+        const ch = line[i];
+        const isParen = ch === '(' || ch === ')';
+        const key = step === 3 && isParen && !madeTypo ? ((madeTypo = true), 'Z') : ch;
+        vm2.win.dispatchEvent('keydown', { key, preventDefault() {} });
+      }
+      await vm2.flushMicrotasks();
+      await vm2.flushMicrotasks();
+      if (step < 3) vm2.getEl('replayStartPatternDrillBtn').click();
+    }
+
+    // MUST tag Repeat after withheld — not first-sight, postWithheldRetry: 1, independentImprovedCount === 0!
+    assert.ok(
+      vm2.getEl('weaknessVerdictBox').innerHTML.includes('Repeat after withheld — not first-sight'),
+      `${inputType}: VM2 verdict must tag Repeat after withheld, got: ${vm2.getEl('weaknessVerdictBox').innerHTML}`
+    );
+    assert.ok(
+      vm2.getEl('proofCheckLineMeta').textContent.includes('Repeat after withheld — not first-sight'),
+      `${inputType}: VM2 Col2 must tag Repeat after withheld, got: ${vm2.getEl('proofCheckLineMeta').textContent}`
+    );
+    assert.ok(
+      vm2.getEl('proofCheckLineMeta').textContent.includes('0 independent check lines improved'),
+      `${inputType}: VM2 Col2 must show 0 independent improved, got: ${vm2.getEl('proofCheckLineMeta').textContent}`
+    );
+    assert.ok(
+      vm2.getEl('proofMultiSessionVal').textContent.includes('1 check run (1 different line · 0 improved)'),
+      `${inputType}: VM2 Col3 mismatch: ${vm2.getEl('proofMultiSessionVal').textContent}`
+    );
+
+    vm2.getEl('replayExportPatternBtn').click();
+    const stdDl2 = vm2.createdDownloads[vm2.createdDownloads.length - 1];
+    const stdJson2 = vm2.blobStore.get(stdDl2.href);
+    const stdObj2 = JSON.parse(stdJson2);
+    assertStrictIntegersOnly(stdObj2);
+    assert.equal(stdObj2.progression.checkRuns.parentheses.length, 1);
+    assert.equal(stdObj2.progression.checkRuns.parentheses[0].postWithheldRetry, 1);
+    assert.equal(summarizeCheckProgression(stdObj2.progression.checkRuns.parentheses).independentImprovedCount, 0);
+    assert.equal(summarizeCheckProgression(stdObj2.progression.checkRuns.parentheses).uniquePromptCount, 1);
+
+    // VM 3 (Fresh VM): Import stdJson2 -> run NEXT unseen prompt #1 cleanly with single keystrokes (0/10)
+    let now3 = 540000;
+    const vm3 = createStudioVm({ perfNowFn: () => now3 });
+    await vm3.flushMicrotasks();
+    const fi3 = vm3.getEl('patternFileInput');
+    fi3.files = [{ text: async () => stdJson2 }];
+    fi3.dispatchEvent('change');
+    await vm3.flushMicrotasks();
+    await vm3.flushMicrotasks();
+
+    const pack1 = generateSyntaxDrillPack('parentheses', { language: 'typescript', depth: 'standard', checkIndex: 1 });
+    assert.equal(pack1.verificationOpportunities, 10, 'Second TS Standard parentheses check prompt has 10 opportunities');
+    vm3.getEl('startPatternDrillBtn').click();
+    const steps3 = [...pack1.drillLines, pack1.verificationLine];
+    for (let step = 0; step < 4; step++) {
+      const line = steps3[step];
+      for (let i = 0; i < line.length; i++) {
+        now3 += 110;
+        vm3.win.dispatchEvent('keydown', { key: line[i], preventDefault() {} });
+      }
+      await vm3.flushMicrotasks();
+      await vm3.flushMicrotasks();
+      if (step < 3) vm3.getEl('replayStartPatternDrillBtn').click();
+    }
+
+    vm3.getEl('replayExportPatternBtn').click();
+    const stdDl3 = vm3.createdDownloads[vm3.createdDownloads.length - 1];
+    const stdJson3 = vm3.blobStore.get(stdDl3.href);
+    const stdObj3 = JSON.parse(stdJson3);
+    assertStrictIntegersOnly(stdObj3);
+    const sum3 = summarizeCheckProgression(stdObj3.progression.checkRuns.parentheses);
+    assert.equal(sum3.uniquePromptCount, 2, `${inputType}: VM3 uniquePromptCount must be 2`);
+    assert.equal(sum3.independentImprovedCount, 1, `${inputType}: VM3 independentImprovedCount must be 1 (NEVER 2)`);
+    assert.equal(stdObj3.progression.checkRuns.parentheses[1].postWithheldRetry, 0);
+    assert.equal(vm3.getEl('proofCheckLineMeta').textContent.includes('2 independent'), false);
+    assert.equal(vm3.getEl('proofCheckLineMeta').textContent.includes('Single check line only'), false);
+    assert.equal(
+      vm3.getEl('proofCheckLineMeta').textContent,
+      '2 different lines run (1 improved vs baseline)'
+    );
+    assert.ok(
+      vm3.getEl('proofMultiSessionVal').textContent.includes('2 check runs (2 different lines · 1 improved)'),
+      `${inputType}: VM3 Col3 mismatch: ${vm3.getEl('proofMultiSessionVal').textContent}`
+    );
+  }
+});
+
+test('v1.6 P1-2: Separate uniquePromptCount vs independentImprovedCount across 3 fresh VMs (5/8 -> 4/10 -> 1/8 vs 4/8 baseline) without ever showing Single check line only at >=2 distinct lines', async () => {
+  let carriedJson = JSON.stringify({
+    schemaVersion: 1,
+    categories: {
+      parentheses: { opportunities: 8, typos: 4 },
+      braces: { opportunities: 0, typos: 0 },
+      brackets: { opportunities: 0, typos: 0 },
+      arrows_ops: { opportunities: 0, typos: 0 },
+      colons_semicolons: { opportunities: 0, typos: 0 },
+      quotes: { opportunities: 0, typos: 0 },
+    },
+  });
+
+  // Target typos across 3 fresh VMs against 4/8 (50.0%) baseline:
+  // Run 1: prompt #0 (8 opps) -> 5/8 (62.5%, Worse): unique=1, improved=0
+  // Run 2: prompt #1 (10 opps) -> 4/10 (40.0%, Improved): unique=2, improved=1
+  // Run 3: prompt #2 (8 opps) -> 1/8 (12.5%, Improved): unique=3, improved=2
+  const plan = [
+    { targetTypos: 5, expectedOpps: 8, expectedUnique: 1, expectedImproved: 0 },
+    { targetTypos: 4, expectedOpps: 10, expectedUnique: 2, expectedImproved: 1 },
+    { targetTypos: 1, expectedOpps: 8, expectedUnique: 3, expectedImproved: 2 },
+  ];
+
+  for (let runIdx = 0; runIdx < plan.length; runIdx++) {
+    const spec = plan[runIdx];
+    let nowMs = 600000 + runIdx * 15000;
+    const vmEnv = createStudioVm({ perfNowFn: () => nowMs });
+    await vmEnv.flushMicrotasks();
+
+    const fi = vmEnv.getEl('patternFileInput');
+    fi.files = [{ text: async () => carriedJson }];
+    fi.dispatchEvent('change');
+    await vmEnv.flushMicrotasks();
+    await vmEnv.flushMicrotasks();
+
+    const pack = generateSyntaxDrillPack('parentheses', {
+      language: 'typescript',
+      depth: 'standard',
+      checkIndex: runIdx,
+    });
+    assert.equal(pack.verificationOpportunities, spec.expectedOpps);
+
+    vmEnv.getEl('startPatternDrillBtn').click();
+    const steps = [...pack.drillLines, pack.verificationLine];
+    for (let step = 0; step < 4; step++) {
+      const line = steps[step];
+      let parenHits = 0;
+      for (let i = 0; i < line.length; i++) {
+        nowMs += 110;
+        const ch = line[i];
+        const isParen = ch === '(' || ch === ')';
+        const key = step === 3 && isParen && parenHits++ < spec.targetTypos ? 'Z' : ch;
+        vmEnv.win.dispatchEvent('keydown', { key, preventDefault() {} });
+      }
+      await vmEnv.flushMicrotasks();
+      await vmEnv.flushMicrotasks();
+      if (step < 3) vmEnv.getEl('replayStartPatternDrillBtn').click();
+    }
+
+    vmEnv.getEl('replayExportPatternBtn').click();
+    const dl = vmEnv.createdDownloads[vmEnv.createdDownloads.length - 1];
+    carriedJson = vmEnv.blobStore.get(dl.href);
+    const parsed = JSON.parse(carriedJson);
+    const summary = summarizeCheckProgression(parsed.progression.checkRuns.parentheses);
+
+    assert.equal(summary.uniquePromptCount, spec.expectedUnique);
+    assert.equal(summary.independentImprovedCount, spec.expectedImproved);
+
+    const col2Meta = vmEnv.getEl('proofCheckLineMeta').textContent;
+    const col3Val = vmEnv.getEl('proofMultiSessionVal').textContent;
+
+    if (runIdx === 0) {
+      assert.ok(col2Meta.includes('Single check line only'), `Run 1 Col2 should mention Single check line only: ${col2Meta}`);
+      assert.ok(col3Val.includes('1 check run (1 different line · 0 improved)'), `Run 1 Col3 mismatch: ${col3Val}`);
+      assert.equal(col3Val.includes('unique'), false, `Col3 must never show independentImprovedCount as unique: ${col3Val}`);
+    } else if (runIdx === 1) {
+      assert.equal(col2Meta.includes('Single check line only'), false, `Run 2 Col2 must NEVER say Single check line only: ${col2Meta}`);
+      assert.equal(col2Meta, '2 different lines run (1 improved vs baseline)');
+      assert.ok(col3Val.includes('2 check runs (2 different lines · 1 improved)'), `Run 2 Col3 mismatch: ${col3Val}`);
+      assert.equal(col3Val.includes('unique'), false);
+    } else {
+      assert.equal(col2Meta.includes('Single check line only'), false, `Run 3 Col2 must NEVER say Single check line only: ${col2Meta}`);
+      assert.equal(col2Meta, '2 independent check lines improved vs baseline');
+      assert.ok(col3Val.includes('3 check runs (3 different lines · 2 improved)'), `Run 3 Col3 mismatch: ${col3Val}`);
+      assert.equal(col3Val.includes('unique'), false);
+    }
+  }
 });
 
 test('Public assets and source files contain zero forbidden internal strings, local paths, or external font CDNs', () => {
